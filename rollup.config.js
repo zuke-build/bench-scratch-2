@@ -11,7 +11,7 @@ import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
 const lib = require('./package.json');
 const outputFileName = 'axios';
-const name = 'axios';
+const name = `axios${Date.now()}`;
 const namedInput = './index.js';
 const defaultInput = './lib/axios.js';
 
