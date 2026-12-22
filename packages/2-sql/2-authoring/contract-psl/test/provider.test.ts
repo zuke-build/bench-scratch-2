@@ -1,0 +1,625 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'pathe';
+import { afterEach, describe, expect, it } from 'vitest';
+import { prismaContract } from '../src/exports/provider';
+import {
+  createPostgresTestContext,
+  pgvectorAuthoringContributions,
+  pgvectorExtensionPack,
+  postgresTarget,
+} from './fixtures';
+
+describe('prismaContract provider helper', () => {
+  const originalCwd = process.cwd();
+  const tempDirs: string[] = [];
+  const baseOptions = {
+    target: postgresTarget,
+  } as const;
+
+  afterEach(async () => {
+    process.chdir(originalCwd);
+    for (const dir of tempDirs) {
+      await rm(dir, { recursive: true, force: true });
+    }
+    tempDirs.length = 0;
+  });
+
+  describe('output derivation (TML-2461)', () => {
+    it('derives output colocated with schema path when output is not provided', () => {
+      const contract = prismaContract('./src/contract/schema.prisma', baseOptions);
+      expect(contract.output).toBe('./src/contract/contract.json');
+    });
+
+    it('honours an explicit output over the derived default', () => {
+      const contract = prismaContract('./src/contract/schema.prisma', {
+        ...baseOptions,
+        output: 'src/generated/contract.json',
+      });
+      expect(contract.output).toBe('src/generated/contract.json');
+    });
+
+    it('derives output for a non-"schema" filename by replacing the extension', () => {
+      const contract = prismaContract('./prisma/main.prisma', baseOptions);
+      expect(contract.output).toBe('./prisma/main.json');
+    });
+
+    it('does not rewrite filenames that merely end in "schema"', () => {
+      const contract = prismaContract('./prisma/my-schema.prisma', baseOptions);
+      expect(contract.output).toBe('./prisma/my-schema.json');
+    });
+  });
+
+  describe('given a valid schema', () => {
+    it('returns contract config and emits SQL Contract from schema path', async () => {
+      const tempDir = await mkdtemp(join(tmpdir(), 'psl-provider-'));
+      tempDirs.push(tempDir);
+      const schemaPath = join(tempDir, 'schema.prisma');
+      await writeFile(
+        schemaPath,
+        `model User {
+  id Int @id
+  email String
+}
+`,
+        'utf-8',
+      );
+
+      process.chdir(tempDir);
+      const contract = prismaContract('./schema.prisma', {
+        ...baseOptions,
+        output: 'output/contract.json',
+      });
+
+      expect(contract.output).toBe('output/contract.json');
+      expect(contract.source.inputs).toEqual(['./schema.prisma']);
+      const result = await contract.source.load(
+        createPostgresTestContext({ resolvedInputs: [schemaPath] }),
+      );
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+
+      expect(result.value).toMatchObject({
+        targetFamily: 'sql',
+        target: 'postgres',
+        storage: {
+          tables: {
+            user: expect.any(Object),
+          },
+        },
+      });
+    });
+
+    it('resolves relative schema paths from configDir when cwd differs', async () => {
+      const configDir = await mkdtemp(join(tmpdir(), 'psl-provider-config-'));
+      const cwdDir = await mkdtemp(join(tmpdir(), 'psl-provider-cwd-'));
+      tempDirs.push(configDir, cwdDir);
+      const schemaPath = join(configDir, 'schema.prisma');
+      await writeFile(
+        schemaPath,
+        `model User {
+  id Int @id
+  email String
+}
+`,
+        'utf-8',
+      );
+
+      process.chdir(cwdDir);
+      const contract = prismaContract('./schema.prisma', baseOptions);
+      const result = await contract.source.load(
+        createPostgresTestContext({ resolvedInputs: [schemaPath] }),
+      );
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+
+      expect(result.value).toMatchObject({
+        storage: {
+          tables: {
+            user: expect.any(Object),
+          },
+        },
+      });
+    });
+
+    it('interprets relation backrelation lists and emits relation metadata', async () => {
+      const tempDir = await mkdtemp(join(tmpdir(), 'psl-provider-'));
+      tempDirs.push(tempDir);
+      const schemaPath = join(tempDir, 'schema.prisma');
+      await writeFile(
+        schemaPath,
+        `model User {
+  id Int @id
+  posts Post[]
+}
+
+model Post {
+  id Int @id
+  userId Int
+  user User @relation(fields: [userId], references: [id])
+}
+`,
+        'utf-8',
+      );
+
+      process.chdir(tempDir);
+      const contract = prismaContract('./schema.prisma', baseOptions);
+      const result = await contract.source.load(
+        createPostgresTestContext({ resolvedInputs: [schemaPath] }),
+      );
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+
+      const models = result.value.models as Record<string, { relations?: Record<string, unknown> }>;
+      expect(models['User']?.relations).toMatchObject({
+        posts: {
+          cardinality: '1:N',
+          on: {
+            localFields: ['id'],
+            targetFields: ['userId'],
+          },
+        },
+      });
+      expect(models['Post']?.relations).toMatchObject({
+        user: {
+          cardinality: 'N:1',
+          on: {
+            localFields: ['userId'],
+            targetFields: ['id'],
+          },
+        },
+      });
+    });
+  });
+
+  describe('given unsupported constructs in schema', () => {
+    it('returns unsupported construct diagnostics with source span context', async () => {
+      const tempDir = await mkdtemp(join(tmpdir(), 'psl-provider-'));
+      tempDirs.push(tempDir);
+      const schemaPath = join(tempDir, 'schema.prisma');
+      await writeFile(
+        schemaPath,
+        `model User {
+  id Int @id
+  things Unknown[]
+}
+`,
+        'utf-8',
+      );
+
+      process.chdir(tempDir);
+      const contract = prismaContract('./schema.prisma', baseOptions);
+      const result = await contract.source.load(
+        createPostgresTestContext({ resolvedInputs: [schemaPath] }),
+      );
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+
+      expect(result.failure.summary).toBe('PSL to SQL contract interpretation failed');
+      expect(result.failure.diagnostics).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: 'PSL_UNSUPPORTED_FIELD_TYPE',
+            sourceId: './schema.prisma',
+            message: expect.stringContaining('Unknown'),
+            span: expect.objectContaining({
+              start: expect.objectContaining({ line: 3 }),
+            }),
+          }),
+        ]),
+      );
+    });
+
+    it('returns diagnostics when navigation list fields declare unsupported attributes', async () => {
+      const tempDir = await mkdtemp(join(tmpdir(), 'psl-provider-'));
+      tempDirs.push(tempDir);
+      const schemaPath = join(tempDir, 'schema.prisma');
+      await writeFile(
+        schemaPath,
+        `model User {
+  id Int @id
+  posts Post[] @unique
+}
+
+model Post {
+  id Int @id
+  userId Int
+  user User @relation(fields: [userId], references: [id])
+}
+`,
+        'utf-8',
+      );
+
+      process.chdir(tempDir);
+      const contract = prismaContract('./schema.prisma', baseOptions);
+      const result = await contract.source.load(
+        createPostgresTestContext({ resolvedInputs: [schemaPath] }),
+      );
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+
+      expect(result.failure.summary).toBe('PSL to SQL contract interpretation failed');
+      expect(result.failure.diagnostics).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: 'PSL_UNSUPPORTED_FIELD_ATTRIBUTE',
+            sourceId: './schema.prisma',
+            message: expect.stringContaining('User.posts'),
+            span: expect.objectContaining({
+              start: expect.objectContaining({ line: 3 }),
+            }),
+          }),
+        ]),
+      );
+    });
+  });
+
+  describe('given namespaced extension constructors in schema', () => {
+    it('returns diagnostics when extension namespace is unrecognized', async () => {
+      const tempDir = await mkdtemp(join(tmpdir(), 'psl-provider-'));
+      tempDirs.push(tempDir);
+      const schemaPath = join(tempDir, 'schema.prisma');
+      await writeFile(
+        schemaPath,
+        `model Document {
+  id Int @id
+  embedding pgvector.Vector(length: 1536)
+}
+`,
+        'utf-8',
+      );
+
+      process.chdir(tempDir);
+      const contract = prismaContract('./schema.prisma', baseOptions);
+      const result = await contract.source.load(
+        createPostgresTestContext({ resolvedInputs: [schemaPath] }),
+      );
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+
+      expect(result.failure.summary).toBe('PSL to SQL contract interpretation failed');
+      expect(result.failure.diagnostics).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: 'PSL_EXTENSION_NAMESPACE_NOT_COMPOSED',
+            sourceId: './schema.prisma',
+            span: expect.objectContaining({
+              start: expect.objectContaining({ line: 3 }),
+            }),
+          }),
+        ]),
+      );
+    });
+
+    it('interprets namespaced extension constructors when extension is composed', async () => {
+      const tempDir = await mkdtemp(join(tmpdir(), 'psl-provider-'));
+      tempDirs.push(tempDir);
+      const schemaPath = join(tempDir, 'schema.prisma');
+      await writeFile(
+        schemaPath,
+        `model Document {
+  id Int @id
+  embedding pgvector.Vector(length: 1536)
+}
+`,
+        'utf-8',
+      );
+
+      process.chdir(tempDir);
+      const contract = prismaContract('./schema.prisma', {
+        ...baseOptions,
+        composedExtensionPackRefs: [pgvectorExtensionPack],
+      });
+      const result = await contract.source.load(
+        createPostgresTestContext({
+          composedExtensionPacks: ['pgvector'],
+          authoringContributions: pgvectorAuthoringContributions,
+          resolvedInputs: [schemaPath],
+        }),
+      );
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      const storage = result.value.storage as unknown as {
+        readonly tables: Record<
+          string,
+          {
+            readonly columns: Record<
+              string,
+              {
+                readonly codecId: string;
+                readonly nativeType: string;
+                readonly typeParams?: Record<string, unknown>;
+              }
+            >;
+          }
+        >;
+      };
+
+      expect(storage.tables).toMatchObject({
+        document: {
+          columns: {
+            embedding: {
+              codecId: 'pg/vector@1',
+              nativeType: 'vector',
+              typeParams: { length: 1536 },
+            },
+          },
+        },
+      });
+      expect(result.value.extensionPacks).toMatchObject({
+        pgvector: {
+          version: pgvectorExtensionPack.version,
+        },
+      });
+    });
+  });
+
+  describe('given unsupported legacy extension attributes in schema', () => {
+    it('returns unsupported attribute diagnostics even when the extension is composed', async () => {
+      const tempDir = await mkdtemp(join(tmpdir(), 'psl-provider-'));
+      tempDirs.push(tempDir);
+      const schemaPath = join(tempDir, 'schema.prisma');
+      await writeFile(
+        schemaPath,
+        `types {
+  Embedding1536 = Bytes @pgvector.column(length: 1536)
+}
+
+model Document {
+  id Int @id
+  embedding Embedding1536
+}
+`,
+        'utf-8',
+      );
+
+      process.chdir(tempDir);
+      const contract = prismaContract('./schema.prisma', {
+        ...baseOptions,
+        composedExtensionPackRefs: [pgvectorExtensionPack],
+      });
+      const result = await contract.source.load(
+        createPostgresTestContext({
+          composedExtensionPacks: ['pgvector'],
+          authoringContributions: pgvectorAuthoringContributions,
+          resolvedInputs: [schemaPath],
+        }),
+      );
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+
+      expect(result.failure.summary).toBe('PSL to SQL contract interpretation failed');
+      expect(result.failure.diagnostics).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: 'PSL_UNSUPPORTED_NAMED_TYPE_ATTRIBUTE',
+            sourceId: './schema.prisma',
+            message: expect.stringContaining('pgvector.column'),
+          }),
+        ]),
+      );
+    });
+  });
+
+  describe('given supported default functions in schema', () => {
+    it('maps function defaults to execution or storage defaults', async () => {
+      const tempDir = await mkdtemp(join(tmpdir(), 'psl-provider-'));
+      tempDirs.push(tempDir);
+      const schemaPath = join(tempDir, 'schema.prisma');
+      await writeFile(
+        schemaPath,
+        `model User {
+  id Int @id
+  cuid2 String @default(cuid(2))
+  uuidV7 String @default(uuid(7))
+  nanoid16 String @default(nanoid(16))
+  dbExpr String @default(dbgenerated("gen_random_uuid()"))
+}
+`,
+        'utf-8',
+      );
+
+      process.chdir(tempDir);
+      const contract = prismaContract('./schema.prisma', baseOptions);
+      const result = await contract.source.load(
+        createPostgresTestContext({ resolvedInputs: [schemaPath] }),
+      );
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+
+      expect(result.value.execution).toMatchObject({
+        mutations: {
+          defaults: [
+            {
+              ref: { table: 'user', column: 'cuid2' },
+              onCreate: { kind: 'generator', id: 'cuid2' },
+            },
+            {
+              ref: { table: 'user', column: 'nanoid16' },
+              onCreate: { kind: 'generator', id: 'nanoid', params: { size: 16 } },
+            },
+            {
+              ref: { table: 'user', column: 'uuidV7' },
+              onCreate: { kind: 'generator', id: 'uuidv7' },
+            },
+          ],
+        },
+      });
+      expect(result.value.storage).toMatchObject({
+        tables: {
+          user: {
+            columns: {
+              dbExpr: {
+                default: {
+                  kind: 'function',
+                  expression: 'gen_random_uuid()',
+                },
+              },
+            },
+          },
+        },
+      });
+    });
+  });
+
+  describe('given unsupported default functions', () => {
+    it('returns actionable default function diagnostics with spans', async () => {
+      const tempDir = await mkdtemp(join(tmpdir(), 'psl-provider-'));
+      tempDirs.push(tempDir);
+      const schemaPath = join(tempDir, 'schema.prisma');
+      await writeFile(
+        schemaPath,
+        `model User {
+  id Int @id
+  cuidValue String @default(cuid())
+}
+`,
+        'utf-8',
+      );
+
+      process.chdir(tempDir);
+      const contract = prismaContract('./schema.prisma', baseOptions);
+      const result = await contract.source.load(
+        createPostgresTestContext({ resolvedInputs: [schemaPath] }),
+      );
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+
+      expect(result.failure.summary).toBe('PSL to SQL contract interpretation failed');
+      expect(result.failure.diagnostics).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: 'PSL_UNKNOWN_DEFAULT_FUNCTION',
+            sourceId: './schema.prisma',
+            message: expect.stringContaining('cuid(2)'),
+            span: expect.objectContaining({
+              start: expect.objectContaining({ line: 3 }),
+            }),
+          }),
+        ]),
+      );
+    });
+  });
+
+  describe('given provider inputs without assembled mutation defaults', () => {
+    it('reports unknown default function when context has no mutation defaults', async () => {
+      const tempDir = await mkdtemp(join(tmpdir(), 'psl-provider-'));
+      tempDirs.push(tempDir);
+      const schemaPath = join(tempDir, 'schema.prisma');
+      await writeFile(
+        schemaPath,
+        `model User {
+  id Int @id
+  externalId String @default(uuid())
+}
+`,
+        'utf-8',
+      );
+
+      process.chdir(tempDir);
+      const contract = prismaContract('./schema.prisma', baseOptions);
+      const result = await contract.source.load(
+        createPostgresTestContext({
+          controlMutationDefaults: {
+            defaultFunctionRegistry: new Map(),
+            generatorDescriptors: [],
+          },
+          resolvedInputs: [schemaPath],
+        }),
+      );
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.failure.diagnostics).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: 'PSL_UNKNOWN_DEFAULT_FUNCTION',
+            message: expect.stringContaining('uuid'),
+          }),
+        ]),
+      );
+    });
+  });
+
+  describe('given a broken codec configuration', () => {
+    it('returns diagnostics when a field uses a type with no codec', async () => {
+      const tempDir = await mkdtemp(join(tmpdir(), 'psl-provider-'));
+      tempDirs.push(tempDir);
+      const schemaPath = join(tempDir, 'schema.prisma');
+      await writeFile(schemaPath, 'model User {\n  id Int @id\n  data Bytes\n}\n', 'utf-8');
+
+      process.chdir(tempDir);
+      const contract = prismaContract('./schema.prisma', baseOptions);
+      const brokenContext = createPostgresTestContext({
+        scalarTypeDescriptors: new Map([
+          ['Int', 'pg/int4@1'],
+          ['Bytes', 'bogus/missing@1'],
+        ]),
+        codecLookup: {
+          get: (id: string) =>
+            id === 'pg/int4@1' ? createPostgresTestContext().codecLookup.get(id) : undefined,
+          targetTypesFor: (id: string) =>
+            id === 'pg/int4@1'
+              ? createPostgresTestContext().codecLookup.targetTypesFor(id)
+              : undefined,
+          metaFor: () => undefined,
+          renderOutputTypeFor: () => undefined,
+        },
+      });
+
+      const result = await contract.source.load(
+        createPostgresTestContext({
+          ...brokenContext,
+          resolvedInputs: [schemaPath],
+        }),
+      );
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.failure.diagnostics).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: 'PSL_UNSUPPORTED_FIELD_TYPE',
+          }),
+        ]),
+      );
+    });
+  });
+
+  describe('given a missing schema file', () => {
+    it('returns PSL_SCHEMA_READ_FAILED diagnostics when schema file is missing', async () => {
+      const tempDir = await mkdtemp(join(tmpdir(), 'psl-provider-'));
+      tempDirs.push(tempDir);
+
+      process.chdir(tempDir);
+      const contract = prismaContract('./missing.prisma', baseOptions);
+      const result = await contract.source.load(
+        createPostgresTestContext({ resolvedInputs: [join(tempDir, 'missing.prisma')] }),
+      );
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+
+      expect(result.failure.summary).toBe('Failed to read Prisma schema at "./missing.prisma"');
+      expect(result.failure.diagnostics).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: 'PSL_SCHEMA_READ_FAILED',
+            sourceId: './missing.prisma',
+          }),
+        ]),
+      );
+      expect(result.failure.meta).toMatchObject({
+        schemaPath: './missing.prisma',
+        absoluteSchemaPath: expect.stringMatching(/missing\.prisma$/),
+      });
+    });
+  });
+});
