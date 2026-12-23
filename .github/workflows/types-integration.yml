@@ -171,7 +171,7 @@ jobs:
               working-directory: json
               run: |
                   npm install
-                  npm run build
+                  npx turbo run build --filter='@html-eslint/eslint-plugin^...'
                   npm install --legacy-peer-deps ../eslint @eslint/core@latest
 
             - name: Run TSC
@@ -209,7 +209,7 @@ jobs:
                       rm -rf "$dir"
                       ln -s "$GITHUB_WORKSPACE/eslint" "$dir"
                   done
-                  npm run build
+                  npx turbo run build --filter='@html-eslint/eslint-plugin^...'
 
             - name: Run TSC
               working-directory: html-eslint/packages/eslint-plugin
