@@ -1,0 +1,13 @@
+{
+  "from": null,
+  "to": "sha256:06733db8971afcf2fb373dcd1278e801e9e1e083d6f07d07bc7479e143c938e3",
+  "labels": [],
+  "providedInvariants": ["pgvector:install-vector-v1"],
+  "createdAt": "2026-06-01T00:00:00.000Z",
+  "hints": {
+    "used": [],
+    "applied": [],
+    "plannerVersion": "2.0.0"
+  },
+  "migrationHash": "sha256:ff4ad2e6c7af025eafc529c7194a81bf2e2d760939892dc49e81fc701088f262"
+}
