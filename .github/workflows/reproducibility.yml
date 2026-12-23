@@ -1,0 +1,66 @@
+name: Build reproducibility
+
+on:
+  pull_request:
+    branches: [v1.x]
+    paths:
+      - lib/**
+      - index.js
+      - index.d.ts
+      - index.d.cts
+      - package.json
+      - package-lock.json
+      - rollup.config.js
+      - gulpfile.js
+      - webpack.config.js
+      - tsconfig.json
+      - .github/workflows/reproducibility.yml
+
+permissions:
+  contents: read
+
+jobs:
+  reproducibility:
+    name: Compare two clean builds
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Setup node
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24.x
+          package-manager-cache: false
+      - name: Build twice from clean installs
+        run: |
+          for n in 1 2; do
+            rm -rf node_modules dist
+            npm ci --ignore-scripts
+            npm run build
+            mkdir -p "$RUNNER_TEMP/build-$n"
+            cp -R dist "$RUNNER_TEMP/build-$n/dist"
+          done
+      - name: Compare builds
+        id: compare
+        run: |
+          mkdir -p "$RUNNER_TEMP/report"
+          cd "$RUNNER_TEMP"
+          if diff -r -u build-1/dist build-2/dist > report/dist.diff; then
+            echo "Builds are identical"
+            echo "differs=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Builds differ"
+            diff -rq build-1/dist build-2/dist > report/summary.txt || true
+            cat report/summary.txt
+            echo "differs=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload reproducibility diff
+        if: steps.compare.outputs.differs == 'true'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: reproducibility-diff
+          path: ${{ runner.temp }}/report
+          if-no-files-found: error
+          retention-days: 7
