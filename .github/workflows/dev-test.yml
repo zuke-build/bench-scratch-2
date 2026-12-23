@@ -29,7 +29,7 @@ jobs:
           - "windows-latest"
         node:
           # Latest even version
-          - "24"
+          - "26"
           # Minimal version for development
           - "20"
         include:
@@ -40,8 +40,6 @@ jobs:
             FULL_TEST: true
           # Versions not tested on linux, normally only even versions
           # If latest version is an odd number, it can be listed below too
-          - os: "ubuntu-24.04"
-            node: "25"
           - os: "ubuntu-24.04"
             node: "22"
     env:
