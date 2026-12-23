@@ -11,6 +11,7 @@
       "persistent": true
     },
     "test": {
+      "cache": false,
       "dependsOn": ["^build"],
       "inputs": ["src/**", "test/**", "dist/**"],
       "env": ["TEST_TIMEOUT_MULTIPLIER"],
@@ -20,11 +21,13 @@
       ]
     },
     "test:journeys": {
+      "cache": false,
       "dependsOn": ["^build"],
       "inputs": ["src/**", "test/**", "dist/**"],
       "env": ["TEST_TIMEOUT_MULTIPLIER"]
     },
     "test:coverage": {
+      "cache": false,
       "dependsOn": ["^build"],
       "inputs": ["src/**", "test/**", "dist/**"],
       "outputs": ["coverage/**"],
