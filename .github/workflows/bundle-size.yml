@@ -1,0 +1,99 @@
+name: Bundle size
+
+on:
+  pull_request:
+    branches: [v1.x]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bundle-size:
+    name: Compare gzipped bundle size
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24.x
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build project
+        run: npm run build
+
+      - name: Download latest 1.x release from npm
+        run: |
+          set -euo pipefail
+          version=$(npm view 'axios@1' version --json | node -e '
+            const v = JSON.parse(require("fs").readFileSync(0, "utf8"));
+            const list = (Array.isArray(v) ? v : [v]).filter((x) => /^1\.\d+\.\d+$/.test(x));
+            list.sort((a, b) => {
+              const [p, q] = [a, b].map((s) => s.split(".").map(Number));
+              return p[0] - q[0] || p[1] - q[1] || p[2] - q[2];
+            });
+            process.stdout.write(list[list.length - 1]);
+          ')
+          echo "RELEASE_VERSION=${version}" >> "$GITHUB_ENV"
+          mkdir -p "${RUNNER_TEMP}/release-tarball" "${RUNNER_TEMP}/release"
+          (cd "${RUNNER_TEMP}/release-tarball" && npm pack "axios@${version}" --silent)
+          tar -xzf "${RUNNER_TEMP}/release-tarball/"axios-*.tgz -C "${RUNNER_TEMP}/release"
+
+      - name: Build comparison table
+        run: |
+          set -euo pipefail
+          {
+            echo '<!-- axios-bundle-size -->'
+            echo '### Bundle size (gzipped)'
+            echo
+            echo "Built from this pull request vs. latest 1.x release on npm (\`axios@${RELEASE_VERSION}\`)."
+            echo
+            echo '| File | Release | Pull request | Diff |'
+            echo '| --- | ---: | ---: | ---: |'
+            for f in dist/axios.js dist/axios.min.js dist/browser/axios.cjs dist/node/axios.cjs; do
+              pr=$(gzip -9 -c "$f" | wc -c)
+              if [ -f "${RUNNER_TEMP}/release/package/$f" ]; then
+                rel=$(gzip -9 -c "${RUNNER_TEMP}/release/package/$f" | wc -c)
+                diff=$((pr - rel))
+                printf '| `%s` | %s B | %s B | %+d B |\n' "$f" "$rel" "$pr" "$diff"
+              else
+                printf '| `%s` | n/a | %s B | n/a |\n' "$f" "$pr"
+              fi
+            done
+          } > "${RUNNER_TEMP}/comment.md"
+          cat "${RUNNER_TEMP}/comment.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment on pull request
+        # Forks get a read-only token, so commenting is skipped there; any other
+        # failure to comment must not fail the pull request either.
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          id=$(gh api --paginate "repos/${GH_REPO}/issues/${PR_NUMBER}/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- axios-bundle-size -->"))) | .id' | head -n1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/${GH_REPO}/issues/comments/${id}" -F body=@"${RUNNER_TEMP}/comment.md"
+          else
+            gh api -X POST "repos/${GH_REPO}/issues/${PR_NUMBER}/comments" -F body=@"${RUNNER_TEMP}/comment.md"
+          fi
