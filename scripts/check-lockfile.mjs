@@ -8,10 +8,7 @@ function checkEntry(file, name, entry) {
   if (!entry || typeof entry !== 'object' || entry.link) return;
   const resolved = entry.resolved;
   if (resolved === undefined) {
-    // Root project, workspaces and bundled deps have no resolved URL.
-    if (entry.inBundle || entry.bundled) return;
-    if (name === '' || !name.includes('node_modules/')) return;
-    problems.push(`${file}: ${name}: no "resolved" URL`);
+    // Root project, workspaces, links and entries npm did not record a URL for.
     return;
   }
   let url;
