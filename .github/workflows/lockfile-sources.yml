@@ -1,0 +1,30 @@
+name: Lockfile sources
+
+on:
+  pull_request:
+    branches: [v1.x]
+    paths:
+      - package-lock.json
+
+permissions:
+  contents: read
+
+jobs:
+  check-lockfile:
+    name: Check package-lock.json sources and integrity
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # The checker is taken from the base branch so that a pull request cannot
+      # weaken the check by editing the script it is checked with.
+      - name: Checkout base branch checker
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.base_ref }}
+          path: base
+          persist-credentials: false
+      - name: Check lockfile sources and integrity
+        run: node base/scripts/check-lockfile.mjs package-lock.json
