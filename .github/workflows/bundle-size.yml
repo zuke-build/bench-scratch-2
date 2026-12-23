@@ -1,0 +1,92 @@
+name: Bundle size
+
+on:
+  pull_request:
+    branches: [v1.x]
+
+permissions:
+  contents: read
+
+jobs:
+  bundle-size:
+    name: Compare gzipped bundle sizes
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24.x
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+
+      - name: Install
+        run: npm ci --ignore-scripts
+
+      - name: Build
+        run: npm run build
+
+      - name: Download latest 1.x release from npm
+        run: |
+          version=$(npm view 'axios@1' version --json | node -e '
+            const v = JSON.parse(require("fs").readFileSync(0, "utf8"));
+            const list = (Array.isArray(v) ? v : [v]).filter((x) => /^1\.\d+\.\d+$/.test(x));
+            list.sort((a, b) => {
+              const [p, q] = [a, b].map((s) => s.split(".").map(Number));
+              return p[0] - q[0] || p[1] - q[1] || p[2] - q[2];
+            });
+            console.log(list[list.length - 1]);
+          ')
+          echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/release" "$RUNNER_TEMP/tarball"
+          (cd "$RUNNER_TEMP/tarball" && npm pack "axios@$version" --silent)
+          tar -xzf "$RUNNER_TEMP"/tarball/*.tgz -C "$RUNNER_TEMP/release"
+
+      - name: Build comment
+        run: |
+          {
+            echo '<!-- axios-bundle-size -->'
+            echo '### Bundle size (gzipped)'
+            echo
+            echo "Built from this pull request vs. latest 1.x release on npm (\`axios@${RELEASE_VERSION}\`)."
+            echo
+            echo '| File | Release | Pull request | Diff |'
+            echo '| --- | ---: | ---: | ---: |'
+            for f in dist/axios.js dist/axios.min.js dist/browser/axios.cjs dist/node/axios.cjs; do
+              pr=n/a; rel=n/a; diff=n/a
+              [ -f "$f" ] && pr=$(gzip -9 -c "$f" | wc -c)
+              [ -f "$RUNNER_TEMP/release/package/$f" ] && rel=$(gzip -9 -c "$RUNNER_TEMP/release/package/$f" | wc -c)
+              if [ "$pr" != n/a ] && [ "$rel" != n/a ]; then
+                diff=$(printf '%+d' $((pr - rel)))
+                diff="$diff B"
+              fi
+              [ "$pr" != n/a ] && pr="$pr B"
+              [ "$rel" != n/a ] && rel="$rel B"
+              echo "| \`$f\` | $rel | $pr | $diff |"
+            done
+          } > "$RUNNER_TEMP/comment.md"
+          cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post comment
+        # Fork PRs get a read-only token, so commenting is not allowed there;
+        # that must not fail the check (the table is still in the job summary).
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          id=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+            --jq '.[] | select(.body | startswith("<!-- axios-bundle-size -->")) | .id' | head -n1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@"$RUNNER_TEMP/comment.md"
+          else
+            gh api -X POST "repos/$REPO/issues/$PR/comments" -F body=@"$RUNNER_TEMP/comment.md"
+          fi
