@@ -1,0 +1,49 @@
+{
+  "name": "@prisma-next/sql-schema-ir",
+  "version": "0.11.0",
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "description": "SQL Schema IR types for schema introspection and verification",
+  "scripts": {
+    "build": "tsdown",
+    "test": "vitest run --passWithNoTests",
+    "test:coverage": "vitest run --coverage --passWithNoTests",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check . --error-on-warnings",
+    "lint:fix": "biome check --write .",
+    "lint:fix:unsafe": "biome check --write --unsafe .",
+    "clean": "rm -rf dist dist-tsc dist-tsc-prod coverage .tmp-output"
+  },
+  "dependencies": {
+    "@prisma-next/contract": "workspace:0.11.0",
+    "@prisma-next/framework-components": "workspace:0.11.0"
+  },
+  "devDependencies": {
+    "@prisma-next/test-utils": "workspace:0.11.0",
+    "@prisma-next/tsconfig": "workspace:0.11.0",
+    "@prisma-next/tsdown": "workspace:0.11.0",
+    "tsdown": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "exports": {
+    ".": "./dist/index.mjs",
+    "./naming": "./dist/exports/naming.mjs",
+    "./types": "./dist/exports/types.mjs",
+    "./package.json": "./package.json"
+  },
+  "types": "./dist/index.d.mts",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/prisma/prisma-next.git",
+    "directory": "packages/2-sql/1-core/schema-ir"
+  }
+}

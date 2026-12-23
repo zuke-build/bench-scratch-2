@@ -1,0 +1,904 @@
+import type { ContractMarkerRecord } from '@prisma-next/contract/types';
+import { parseMarkerRowSafely, withMarkerReadErrorHandling } from '@prisma-next/errors/execution';
+import type { SqlControlAdapter } from '@prisma-next/family-sql/control-adapter';
+import { parseContractMarkerRow } from '@prisma-next/family-sql/verify';
+import type { CodecLookup } from '@prisma-next/framework-components/codec';
+import {
+  APP_SPACE_ID,
+  type ControlDriverInstance,
+} from '@prisma-next/framework-components/control';
+import { UNBOUND_NAMESPACE_ID } from '@prisma-next/framework-components/ir';
+import type { PostgresEnumStorageEntry } from '@prisma-next/sql-contract/types';
+import type {
+  AnyQueryAst,
+  LoweredStatement,
+  LowererContext,
+} from '@prisma-next/sql-relational-core/ast';
+import type {
+  PrimaryKey,
+  SqlColumnIR,
+  SqlForeignKeyIR,
+  SqlIndexIR,
+  SqlReferentialAction,
+  SqlSchemaIR,
+  SqlTableIR,
+  SqlUniqueIR,
+} from '@prisma-next/sql-schema-ir/types';
+import { parsePostgresDefault } from '@prisma-next/target-postgres/default-normalizer';
+import { readExistingEnumValues } from '@prisma-next/target-postgres/enum-planning';
+import { normalizeSchemaNativeType } from '@prisma-next/target-postgres/native-type-normalizer';
+import { ifDefined } from '@prisma-next/utils/defined';
+import { createPostgresBuiltinCodecLookup } from './codec-lookup';
+import { introspectPostgresEnumTypes } from './enum-control-hooks';
+import { renderLoweredSql } from './sql-renderer';
+import type { PostgresContract } from './types';
+
+const POSTGRES_MARKER_TABLE = 'prisma_contract.marker';
+
+/**
+ * Postgres control plane adapter for control-plane operations like introspection.
+ * Provides target-specific implementations for control-plane domain actions.
+ */
+export class PostgresControlAdapter implements SqlControlAdapter<'postgres'> {
+  readonly familyId = 'sql' as const;
+  readonly targetId = 'postgres' as const;
+
+  private readonly codecLookup: CodecLookup;
+
+  /**
+   * @param codecLookup - Codec lookup used by the SQL renderer to resolve
+   *   per-codec metadata at lower-time. Defaults to a Postgres-builtins-only
+   *   lookup when omitted. Stack-aware callers
+   *   (`SqlControlAdapterDescriptor.create(stack)`) supply
+   *   `stack.codecLookup` so extension codecs are visible to the renderer.
+   */
+  constructor(codecLookup?: CodecLookup) {
+    this.codecLookup = codecLookup ?? createPostgresBuiltinCodecLookup();
+  }
+
+  /**
+   * Target-specific normalizer for raw Postgres default expressions.
+   * Used by schema verification to normalize raw defaults before comparison.
+   */
+  readonly normalizeDefault = parsePostgresDefault;
+
+  /**
+   * Target-specific normalizer for Postgres schema native type names.
+   * Used by schema verification to normalize introspected type names
+   * before comparison with contract native types.
+   */
+  readonly normalizeNativeType = normalizeSchemaNativeType;
+
+  /**
+   * Bridges native `PostgresEnumStorageEntry` IR walks against the Postgres
+   * introspection shape (`schema.annotations.pg.storageTypes`). Lets
+   * the family-level schema verifier walk enum types without reaching
+   * into target-specific annotation layouts itself.
+   */
+  readonly resolveExistingEnumValues = (
+    schema: SqlSchemaIR,
+    enumType: PostgresEnumStorageEntry,
+  ): readonly string[] | null => readExistingEnumValues(schema, enumType.nativeType);
+
+  /**
+   * Lower a SQL query AST into a Postgres-flavored `{ sql, params }` payload.
+   *
+   * Delegates to the shared `renderLoweredSql` renderer so the control adapter
+   * emits byte-identical SQL to `PostgresAdapterImpl.lower()` for the same AST
+   * and contract. Used at migration plan/emit time (e.g. by `dataTransform`)
+   * without instantiating the runtime adapter.
+   */
+  lower(ast: AnyQueryAst, context: LowererContext<unknown>): LoweredStatement {
+    return renderLoweredSql(ast, context.contract as PostgresContract, this.codecLookup);
+  }
+
+  /**
+   * Reads the contract marker from `prisma_contract.marker`. Probes
+   * `information_schema.tables` first so a fresh database (where the
+   * `prisma_contract` schema doesn't yet exist) returns `null` instead of a
+   * "relation does not exist" error — some Postgres wire-protocol clients
+   * (e.g. PGlite's TCP proxy) don't fully recover from extended-protocol
+   * parse errors, so we probe before reading.
+   */
+  async readMarker(
+    driver: ControlDriverInstance<'sql', 'postgres'>,
+    space: string,
+  ): Promise<ContractMarkerRecord | null> {
+    const markerContext = { space, markerLocation: POSTGRES_MARKER_TABLE };
+    const exists = await withMarkerReadErrorHandling(
+      () =>
+        driver.query(
+          `select 1
+       from information_schema.tables
+       where table_schema = $1 and table_name = $2`,
+          ['prisma_contract', 'marker'],
+        ),
+      markerContext,
+    );
+    if (exists.rows.length === 0) {
+      return null;
+    }
+
+    const result = await withMarkerReadErrorHandling(
+      () =>
+        driver.query<{
+          core_hash: string;
+          profile_hash: string;
+          contract_json: unknown | null;
+          canonical_version: number | null;
+          updated_at: Date | string;
+          app_tag: string | null;
+          meta: unknown | null;
+          invariants: readonly string[];
+        }>(
+          `select
+         core_hash,
+         profile_hash,
+         contract_json,
+         canonical_version,
+         updated_at,
+         app_tag,
+         meta,
+         invariants
+       from prisma_contract.marker
+       where space = $1`,
+          [space],
+        ),
+      markerContext,
+    );
+
+    const row = result.rows[0];
+    if (!row) return null;
+    return parseMarkerRowSafely(row, parseContractMarkerRow, markerContext);
+  }
+
+  /**
+   * Reads every row from `prisma_contract.marker` and returns them keyed
+   * by `space`. Mirrors the existence probe in {@link readMarker}: a
+   * fresh database without the `prisma_contract` schema returns an empty
+   * map rather than raising "relation does not exist".
+   */
+  async readAllMarkers(
+    driver: ControlDriverInstance<'sql', 'postgres'>,
+  ): Promise<ReadonlyMap<string, ContractMarkerRecord>> {
+    const markerContext = { space: APP_SPACE_ID, markerLocation: POSTGRES_MARKER_TABLE };
+    const exists = await withMarkerReadErrorHandling(
+      () =>
+        driver.query(
+          `select 1
+       from information_schema.tables
+       where table_schema = $1 and table_name = $2`,
+          ['prisma_contract', 'marker'],
+        ),
+      markerContext,
+    );
+    if (exists.rows.length === 0) {
+      return new Map();
+    }
+
+    const result = await withMarkerReadErrorHandling(
+      () =>
+        driver.query<{
+          space: string;
+          core_hash: string;
+          profile_hash: string;
+          contract_json: unknown | null;
+          canonical_version: number | null;
+          updated_at: Date | string;
+          app_tag: string | null;
+          meta: unknown | null;
+          invariants: readonly string[];
+        }>(
+          `select
+         space,
+         core_hash,
+         profile_hash,
+         contract_json,
+         canonical_version,
+         updated_at,
+         app_tag,
+         meta,
+         invariants
+       from prisma_contract.marker`,
+        ),
+      markerContext,
+    );
+
+    const rows = new Map<string, ContractMarkerRecord>();
+    for (const row of result.rows) {
+      rows.set(
+        row.space,
+        parseMarkerRowSafely(row, parseContractMarkerRow, {
+          space: row.space,
+          markerLocation: POSTGRES_MARKER_TABLE,
+        }),
+      );
+    }
+    return rows;
+  }
+
+  /**
+   * Introspects a Postgres database schema and returns a raw SqlSchemaIR.
+   *
+   * This is a pure schema discovery operation that queries the Postgres catalog
+   * and returns the schema structure without type mapping or contract enrichment.
+   * Type mapping and enrichment are handled separately by enrichment helpers.
+   *
+   * When `contract` is provided and its storage declares more than one
+   * namespace (or any explicit bound namespace), the adapter walks every
+   * declared namespace and merges the per-schema introspection results
+   * into a single `SqlSchemaIR`. `UNBOUND_NAMESPACE_ID` resolves to the
+   * connection's `current_schema()` so late-bound tables follow the
+   * runtime `search_path`. When no contract is passed, the adapter falls
+   * back to introspecting the single `schema` argument (defaulting to
+   * `'public'`).
+   *
+   * Uses batched queries to minimize database round trips (6 queries per
+   * schema walked).
+   *
+   * @param driver - ControlDriverInstance<'sql', 'postgres'> instance for executing queries
+   * @param contract - Optional contract for contract-guided introspection (multi-namespace walk, filtering)
+   * @param schema - Schema name to introspect when no contract is provided (defaults to 'public')
+   * @returns Promise resolving to SqlSchemaIR representing the live database schema
+   */
+  async introspect(
+    driver: ControlDriverInstance<'sql', 'postgres'>,
+    contract?: unknown,
+    schema = 'public',
+  ): Promise<SqlSchemaIR> {
+    const declaredNamespaces = extractContractNamespaceIds(contract);
+    const ir =
+      declaredNamespaces.length > 0
+        ? await this.introspectNamespaces(driver, declaredNamespaces)
+        : await this.introspectSchema(driver, schema);
+    // Capture the list of non-system schemas so downstream planners
+    // (e.g. `verifyPostgresNamespacePresence`) can determine which
+    // contract-declared namespaces need a `CREATE SCHEMA` before the
+    // table DDL.
+    const existingSchemas = await this.listExistingSchemas(driver);
+    const annotations = ir.annotations ?? {};
+    const pg = (annotations as { pg?: Record<string, unknown> }).pg ?? {};
+    return {
+      ...ir,
+      annotations: {
+        ...annotations,
+        pg: { ...pg, existingSchemas },
+      },
+    };
+  }
+
+  /**
+   * Lists every non-system schema present in the connected database.
+   * The introspection consumer (`verifyPostgresNamespacePresence`)
+   * treats the result as the authoritative ground truth — declared
+   * namespaces whose `ddlSchemaName` is missing from this list become
+   * `missing_schema` issues, and the planner emits the matching
+   * `CREATE SCHEMA` before table DDL.
+   */
+  private async listExistingSchemas(
+    driver: ControlDriverInstance<'sql', 'postgres'>,
+  ): Promise<readonly string[]> {
+    const result = await driver.query<{ nspname: string }>(
+      `SELECT nspname
+       FROM pg_catalog.pg_namespace
+       WHERE nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+         AND nspname NOT LIKE 'pg_temp_%'
+         AND nspname NOT LIKE 'pg_toast_temp_%'
+       ORDER BY nspname`,
+    );
+    return result.rows.map((row) => row.nspname);
+  }
+
+  /**
+   * Walks every declared namespace, resolving `UNBOUND_NAMESPACE_ID` to
+   * the connection's `current_schema()`, and merges the per-schema results
+   * into a single `SqlSchemaIR`. The merged `tables` map is flat (keyed by
+   * table name) so callers that look up by `tableName` see every contract
+   * table regardless of which namespace it lives in.
+   */
+  private async introspectNamespaces(
+    driver: ControlDriverInstance<'sql', 'postgres'>,
+    namespaceIds: readonly string[],
+  ): Promise<SqlSchemaIR> {
+    const resolvedSchemas = await Promise.all(
+      namespaceIds.map(async (id) => {
+        if (id === UNBOUND_NAMESPACE_ID) {
+          const { rows } = await driver.query<{ current_schema: string }>(
+            'SELECT current_schema() AS current_schema',
+          );
+          return rows[0]?.current_schema ?? 'public';
+        }
+        return id;
+      }),
+    );
+    const uniqueSchemas = Array.from(new Set(resolvedSchemas));
+
+    const perSchema = await Promise.all(uniqueSchemas.map((s) => this.introspectSchema(driver, s)));
+
+    const mergedTables: Record<string, SqlTableIR> = {};
+    for (const ir of perSchema) {
+      for (const [tableName, table] of Object.entries(ir.tables)) {
+        mergedTables[tableName] = table;
+      }
+    }
+
+    // Annotations carry the first schema's metadata (Postgres version,
+    // enum storage types). Multi-namespace storage types are introspected
+    // per schema; merging them is deferred until a contract actually
+    // declares enum types on more than one namespace.
+    const firstAnnotations = perSchema[0]?.annotations;
+    return {
+      tables: mergedTables,
+      ...ifDefined('annotations', firstAnnotations),
+    };
+  }
+
+  /**
+   * Introspects a single Postgres schema and returns a raw SqlSchemaIR
+   * containing only the tables in that schema. Used by `introspect` as
+   * the per-namespace walk.
+   */
+  private async introspectSchema(
+    driver: ControlDriverInstance<'sql', 'postgres'>,
+    schema: string,
+  ): Promise<SqlSchemaIR> {
+    // Execute all queries in parallel for efficiency (6 queries instead of 5T+1)
+    const [tablesResult, columnsResult, pkResult, fkResult, uniqueResult, indexResult] =
+      await Promise.all([
+        // Query all tables
+        driver.query<{ table_name: string }>(
+          `SELECT table_name
+         FROM information_schema.tables
+         WHERE table_schema = $1
+           AND table_type = 'BASE TABLE'
+         ORDER BY table_name`,
+          [schema],
+        ),
+        // Query all columns for all tables in schema
+        driver.query<{
+          table_name: string;
+          column_name: string;
+          data_type: string;
+          udt_name: string;
+          is_nullable: string;
+          character_maximum_length: number | null;
+          numeric_precision: number | null;
+          numeric_scale: number | null;
+          column_default: string | null;
+          formatted_type: string | null;
+        }>(
+          `SELECT
+           c.table_name,
+           column_name,
+           data_type,
+           udt_name,
+           is_nullable,
+           character_maximum_length,
+           numeric_precision,
+           numeric_scale,
+           column_default,
+           format_type(a.atttypid, a.atttypmod) AS formatted_type
+         FROM information_schema.columns c
+         JOIN pg_catalog.pg_class cl
+           ON cl.relname = c.table_name
+         JOIN pg_catalog.pg_namespace ns
+           ON ns.nspname = c.table_schema
+           AND ns.oid = cl.relnamespace
+         JOIN pg_catalog.pg_attribute a
+           ON a.attrelid = cl.oid
+           AND a.attname = c.column_name
+           AND a.attnum > 0
+           AND NOT a.attisdropped
+         WHERE c.table_schema = $1
+         ORDER BY c.table_name, c.ordinal_position`,
+          [schema],
+        ),
+        // Query all primary keys for all tables in schema
+        driver.query<{
+          table_name: string;
+          constraint_name: string;
+          column_name: string;
+          ordinal_position: number;
+        }>(
+          `SELECT
+           tc.table_name,
+           tc.constraint_name,
+           kcu.column_name,
+           kcu.ordinal_position
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu
+           ON tc.constraint_name = kcu.constraint_name
+           AND tc.table_schema = kcu.table_schema
+           AND tc.table_name = kcu.table_name
+         WHERE tc.table_schema = $1
+           AND tc.constraint_type = 'PRIMARY KEY'
+         ORDER BY tc.table_name, kcu.ordinal_position`,
+          [schema],
+        ),
+        // Query all foreign keys for all tables in schema, including referential actions.
+        // Uses pg_catalog for correct positional pairing of composite FK columns
+        // (information_schema.constraint_column_usage lacks ordinal_position,
+        // which causes Cartesian products for multi-column FKs).
+        driver.query<{
+          table_name: string;
+          constraint_name: string;
+          column_name: string;
+          ordinal_position: number;
+          referenced_table_schema: string;
+          referenced_table_name: string;
+          referenced_column_name: string;
+          delete_rule: string;
+          update_rule: string;
+        }>(
+          `SELECT
+           tc.table_name,
+           tc.constraint_name,
+           kcu.column_name,
+           kcu.ordinal_position,
+           ref_ns.nspname AS referenced_table_schema,
+           ref_cl.relname AS referenced_table_name,
+           ref_att.attname AS referenced_column_name,
+           rc.delete_rule,
+           rc.update_rule
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu
+           ON tc.constraint_name = kcu.constraint_name
+           AND tc.table_schema = kcu.table_schema
+           AND tc.table_name = kcu.table_name
+         JOIN pg_catalog.pg_constraint pgc
+           ON pgc.conname = tc.constraint_name
+           AND pgc.connamespace = (
+             SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = tc.table_schema
+           )
+         JOIN pg_catalog.pg_class ref_cl
+           ON ref_cl.oid = pgc.confrelid
+         JOIN pg_catalog.pg_namespace ref_ns
+           ON ref_ns.oid = ref_cl.relnamespace
+         JOIN pg_catalog.pg_attribute ref_att
+           ON ref_att.attrelid = pgc.confrelid
+           AND ref_att.attnum = pgc.confkey[kcu.ordinal_position]
+         JOIN information_schema.referential_constraints rc
+           ON rc.constraint_name = tc.constraint_name
+           AND rc.constraint_schema = tc.table_schema
+         WHERE tc.table_schema = $1
+           AND tc.constraint_type = 'FOREIGN KEY'
+         ORDER BY tc.table_name, tc.constraint_name, kcu.ordinal_position`,
+          [schema],
+        ),
+        // Query all unique constraints for all tables in schema (excluding PKs)
+        driver.query<{
+          table_name: string;
+          constraint_name: string;
+          column_name: string;
+          ordinal_position: number;
+        }>(
+          `SELECT
+           tc.table_name,
+           tc.constraint_name,
+           kcu.column_name,
+           kcu.ordinal_position
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu
+           ON tc.constraint_name = kcu.constraint_name
+           AND tc.table_schema = kcu.table_schema
+           AND tc.table_name = kcu.table_name
+         WHERE tc.table_schema = $1
+           AND tc.constraint_type = 'UNIQUE'
+         ORDER BY tc.table_name, tc.constraint_name, kcu.ordinal_position`,
+          [schema],
+        ),
+        // Query all indexes for all tables in schema (excluding constraints).
+        // `index_position` is the column's position within the index (1-based),
+        // derived from `pg_index.indkey` so composite indexes round-trip with
+        // their declared column order intact.
+        driver.query<{
+          tablename: string;
+          indexname: string;
+          indisunique: boolean;
+          attname: string | null;
+          index_position: number;
+          amname: string | null;
+          reloptions: string[] | null;
+        }>(
+          // `ix.indkey` is an int2vector of column numbers in the order the
+          // columns appear in the index definition. Unnest it WITH ORDINALITY
+          // so each (index, column) row carries its position in the index,
+          // then ORDER BY that position. Without this the rows come back in
+          // table-column order (`a.attnum`), which silently shuffles the
+          // columns of any composite index whose index order differs from
+          // the table order — verification compares against the contract
+          // with order-sensitive equality and reports a spurious
+          // `index_mismatch`.
+          `SELECT
+           i.tablename,
+           i.indexname,
+           ix.indisunique,
+           a.attname,
+           k.ord AS index_position,
+           am.amname,
+           ic.reloptions
+         FROM pg_indexes i
+         JOIN pg_class ic ON ic.relname = i.indexname
+         JOIN pg_namespace ins ON ins.oid = ic.relnamespace AND ins.nspname = $1
+         JOIN pg_index ix ON ix.indexrelid = ic.oid
+         JOIN pg_am am ON am.oid = ic.relam
+         JOIN pg_class t ON t.oid = ix.indrelid
+         JOIN pg_namespace tn ON tn.oid = t.relnamespace AND tn.nspname = $1
+         JOIN LATERAL unnest(ix.indkey::int[]) WITH ORDINALITY AS k(attnum, ord) ON true
+         LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum AND a.attnum > 0
+         WHERE i.schemaname = $1
+           AND NOT EXISTS (
+             SELECT 1
+             FROM information_schema.table_constraints tc
+             WHERE tc.table_schema = $1
+               AND tc.table_name = i.tablename
+               AND tc.constraint_name = i.indexname
+           )
+         ORDER BY i.tablename, i.indexname, k.ord`,
+          [schema],
+        ),
+      ]);
+
+    // Group results by table name for efficient lookup
+    const columnsByTable = groupBy(columnsResult.rows, 'table_name');
+    const pksByTable = groupBy(pkResult.rows, 'table_name');
+    const fksByTable = groupBy(fkResult.rows, 'table_name');
+    const uniquesByTable = groupBy(uniqueResult.rows, 'table_name');
+    const indexesByTable = groupBy(indexResult.rows, 'tablename');
+
+    // Get set of PK constraint names per table (to exclude from uniques)
+    const pkConstraintsByTable = new Map<string, Set<string>>();
+    for (const row of pkResult.rows) {
+      let constraints = pkConstraintsByTable.get(row.table_name);
+      if (!constraints) {
+        constraints = new Set();
+        pkConstraintsByTable.set(row.table_name, constraints);
+      }
+      constraints.add(row.constraint_name);
+    }
+
+    const tables: Record<string, SqlTableIR> = {};
+
+    for (const tableRow of tablesResult.rows) {
+      const tableName = tableRow.table_name;
+
+      // Process columns for this table
+      const columns: Record<string, SqlColumnIR> = {};
+      for (const colRow of columnsByTable.get(tableName) ?? []) {
+        let nativeType = colRow.udt_name;
+        const formattedType = colRow.formatted_type
+          ? normalizeFormattedType(colRow.formatted_type, colRow.data_type, colRow.udt_name)
+          : null;
+        if (formattedType) {
+          nativeType = formattedType;
+        } else if (colRow.data_type === 'character varying' || colRow.data_type === 'character') {
+          if (colRow.character_maximum_length) {
+            nativeType = `${colRow.data_type}(${colRow.character_maximum_length})`;
+          } else {
+            nativeType = colRow.data_type;
+          }
+        } else if (colRow.data_type === 'numeric' || colRow.data_type === 'decimal') {
+          if (colRow.numeric_precision && colRow.numeric_scale !== null) {
+            nativeType = `${colRow.data_type}(${colRow.numeric_precision},${colRow.numeric_scale})`;
+          } else if (colRow.numeric_precision) {
+            nativeType = `${colRow.data_type}(${colRow.numeric_precision})`;
+          } else {
+            nativeType = colRow.data_type;
+          }
+        } else {
+          nativeType = colRow.udt_name || colRow.data_type;
+        }
+
+        columns[colRow.column_name] = {
+          name: colRow.column_name,
+          nativeType,
+          nullable: colRow.is_nullable === 'YES',
+          ...ifDefined('default', colRow.column_default ?? undefined),
+        };
+      }
+
+      // Process primary key
+      const pkRows = [...(pksByTable.get(tableName) ?? [])];
+      const primaryKeyColumns = pkRows
+        .sort((a, b) => a.ordinal_position - b.ordinal_position)
+        .map((row) => row.column_name);
+      const primaryKey: PrimaryKey | undefined =
+        primaryKeyColumns.length > 0
+          ? {
+              columns: primaryKeyColumns,
+              ...(pkRows[0]?.constraint_name ? { name: pkRows[0].constraint_name } : {}),
+            }
+          : undefined;
+
+      // Process foreign keys
+      const foreignKeysMap = new Map<
+        string,
+        {
+          columns: string[];
+          referencedTable: string;
+          referencedSchema: string;
+          referencedColumns: string[];
+          name: string;
+          deleteRule: string;
+          updateRule: string;
+        }
+      >();
+      for (const fkRow of fksByTable.get(tableName) ?? []) {
+        const existing = foreignKeysMap.get(fkRow.constraint_name);
+        if (existing) {
+          existing.columns.push(fkRow.column_name);
+          existing.referencedColumns.push(fkRow.referenced_column_name);
+        } else {
+          foreignKeysMap.set(fkRow.constraint_name, {
+            columns: [fkRow.column_name],
+            referencedTable: fkRow.referenced_table_name,
+            referencedSchema: fkRow.referenced_table_schema,
+            referencedColumns: [fkRow.referenced_column_name],
+            name: fkRow.constraint_name,
+            deleteRule: fkRow.delete_rule,
+            updateRule: fkRow.update_rule,
+          });
+        }
+      }
+      const foreignKeys: readonly SqlForeignKeyIR[] = Array.from(foreignKeysMap.values()).map(
+        (fk) => ({
+          columns: Object.freeze([...fk.columns]) as readonly string[],
+          referencedTable: fk.referencedTable,
+          referencedSchema: fk.referencedSchema,
+          referencedColumns: Object.freeze([...fk.referencedColumns]) as readonly string[],
+          name: fk.name,
+          ...ifDefined('onDelete', mapReferentialAction(fk.deleteRule)),
+          ...ifDefined('onUpdate', mapReferentialAction(fk.updateRule)),
+        }),
+      );
+
+      // Process unique constraints (excluding those that are also PKs)
+      const pkConstraints = pkConstraintsByTable.get(tableName) ?? new Set();
+      const uniquesMap = new Map<string, { columns: string[]; name: string }>();
+      for (const uniqueRow of uniquesByTable.get(tableName) ?? []) {
+        // Skip if this constraint is also a primary key
+        if (pkConstraints.has(uniqueRow.constraint_name)) {
+          continue;
+        }
+        const existing = uniquesMap.get(uniqueRow.constraint_name);
+        if (existing) {
+          existing.columns.push(uniqueRow.column_name);
+        } else {
+          uniquesMap.set(uniqueRow.constraint_name, {
+            columns: [uniqueRow.column_name],
+            name: uniqueRow.constraint_name,
+          });
+        }
+      }
+      const uniques: readonly SqlUniqueIR[] = Array.from(uniquesMap.values()).map((uq) => ({
+        columns: Object.freeze([...uq.columns]) as readonly string[],
+        name: uq.name,
+      }));
+
+      // Process indexes
+      const indexesMap = new Map<
+        string,
+        {
+          columns: string[];
+          name: string;
+          unique: boolean;
+          type: string | undefined;
+          options: Record<string, string> | undefined;
+        }
+      >();
+      for (const idxRow of indexesByTable.get(tableName) ?? []) {
+        if (!idxRow.attname) {
+          continue;
+        }
+        const existing = indexesMap.get(idxRow.indexname);
+        if (existing) {
+          existing.columns.push(idxRow.attname);
+        } else {
+          // Drop btree (the Postgres default) so a contract index without an
+          // explicit type matches a default-method introspected index without
+          // forcing DROP+CREATE on every plan.
+          const indexType = idxRow.amname && idxRow.amname !== 'btree' ? idxRow.amname : undefined;
+          const indexOptions = parsePgReloptions(idxRow.reloptions, idxRow.indexname);
+          indexesMap.set(idxRow.indexname, {
+            columns: [idxRow.attname],
+            name: idxRow.indexname,
+            unique: idxRow.indisunique,
+            type: indexType,
+            options: indexOptions,
+          });
+        }
+      }
+      const indexes: readonly SqlIndexIR[] = Array.from(indexesMap.values()).map((idx) => ({
+        columns: Object.freeze([...idx.columns]) as readonly string[],
+        name: idx.name,
+        unique: idx.unique,
+        ...(idx.type !== undefined && { type: idx.type }),
+        ...(idx.options !== undefined && { options: idx.options }),
+      }));
+
+      tables[tableName] = {
+        name: tableName,
+        columns,
+        ...ifDefined('primaryKey', primaryKey),
+        foreignKeys,
+        uniques,
+        indexes,
+      };
+    }
+
+    const storageTypes = await introspectPostgresEnumTypes({ driver, schemaName: schema });
+
+    const annotations = {
+      pg: {
+        schema,
+        version: await this.getPostgresVersion(driver),
+        ...ifDefined(
+          'storageTypes',
+          Object.keys(storageTypes).length > 0 ? storageTypes : undefined,
+        ),
+      },
+    };
+
+    return {
+      tables,
+      annotations,
+    };
+  }
+
+  /**
+   * Gets the Postgres version from the database.
+   */
+  private async getPostgresVersion(
+    driver: ControlDriverInstance<'sql', 'postgres'>,
+  ): Promise<string> {
+    const result = await driver.query<{ version: string }>('SELECT version() AS version', []);
+    const versionString = result.rows[0]?.version ?? '';
+    // Extract version number from "PostgreSQL 15.1 ..." format
+    const match = versionString.match(/PostgreSQL (\d+\.\d+)/);
+    return match?.[1] ?? 'unknown';
+  }
+}
+
+/**
+ * Extracts the namespace coordinate ids declared on a contract's storage,
+ * or returns an empty array when no contract (or no storage / namespaces)
+ * is present. Used by `PostgresControlAdapter.introspect` to decide
+ * between the multi-namespace walk and the single-schema fallback.
+ */
+function extractContractNamespaceIds(contract: unknown): readonly string[] {
+  if (contract === null || typeof contract !== 'object') return [];
+  const storage = (contract as { storage?: unknown }).storage;
+  if (storage === null || typeof storage !== 'object') return [];
+  const namespaces = (storage as { namespaces?: unknown }).namespaces;
+  if (namespaces === null || typeof namespaces !== 'object') return [];
+  return Object.keys(namespaces as Record<string, unknown>);
+}
+
+function normalizeFormattedType(formattedType: string, dataType: string, udtName: string): string {
+  if (formattedType === 'integer') {
+    return 'int4';
+  }
+  if (formattedType === 'smallint') {
+    return 'int2';
+  }
+  if (formattedType === 'bigint') {
+    return 'int8';
+  }
+  if (formattedType === 'real') {
+    return 'float4';
+  }
+  if (formattedType === 'double precision') {
+    return 'float8';
+  }
+  if (formattedType === 'boolean') {
+    return 'bool';
+  }
+  if (formattedType.startsWith('varchar')) {
+    return formattedType.replace('varchar', 'character varying');
+  }
+  if (formattedType.startsWith('bpchar')) {
+    return formattedType.replace('bpchar', 'character');
+  }
+  if (formattedType.startsWith('varbit')) {
+    return formattedType.replace('varbit', 'bit varying');
+  }
+  if (dataType === 'timestamp with time zone' || udtName === 'timestamptz') {
+    return formattedType.replace('timestamp', 'timestamptz').replace(' with time zone', '').trim();
+  }
+  if (dataType === 'timestamp without time zone' || udtName === 'timestamp') {
+    return formattedType.replace(' without time zone', '').trim();
+  }
+  if (dataType === 'time with time zone' || udtName === 'timetz') {
+    return formattedType.replace('time', 'timetz').replace(' with time zone', '').trim();
+  }
+  if (dataType === 'time without time zone' || udtName === 'time') {
+    return formattedType.replace(' without time zone', '').trim();
+  }
+  // Only dataType === 'USER-DEFINED' should ever be quoted, but this should be safe without
+  // checking that explicitly either way
+  if (formattedType.startsWith('"') && formattedType.endsWith('"')) {
+    return formattedType.slice(1, -1);
+  }
+  return formattedType;
+}
+
+/**
+ * The five standard PostgreSQL referential action rules as returned by
+ * `information_schema.referential_constraints.delete_rule` / `update_rule`.
+ */
+type PgReferentialActionRule = 'NO ACTION' | 'RESTRICT' | 'CASCADE' | 'SET NULL' | 'SET DEFAULT';
+
+const PG_REFERENTIAL_ACTION_MAP: Record<PgReferentialActionRule, SqlReferentialAction> = {
+  'NO ACTION': 'noAction',
+  RESTRICT: 'restrict',
+  CASCADE: 'cascade',
+  'SET NULL': 'setNull',
+  'SET DEFAULT': 'setDefault',
+};
+
+/**
+ * Maps a Postgres referential action rule to the canonical SqlReferentialAction.
+ * Returns undefined for 'NO ACTION' (the database default) to keep the IR sparse.
+ * Throws for unrecognized rules to prevent silent data loss.
+ */
+function mapReferentialAction(rule: string): SqlReferentialAction | undefined {
+  const mapped = PG_REFERENTIAL_ACTION_MAP[rule as PgReferentialActionRule];
+  if (mapped === undefined) {
+    throw new Error(
+      `Unknown PostgreSQL referential action rule: "${rule}". Expected one of: NO ACTION, RESTRICT, CASCADE, SET NULL, SET DEFAULT.`,
+    );
+  }
+  if (mapped === 'noAction') return undefined;
+  return mapped;
+}
+
+/**
+ * Groups an array of objects by a specified key.
+ * Returns a Map for O(1) lookup by group key.
+ */
+/**
+ * Parses a `pg_class.reloptions` array into a `Record<string, string>`.
+ *
+ * Postgres returns reloptions as a `text[]` whose entries are `key=value`
+ * strings; the value side is always a string regardless of the underlying
+ * scalar type. The verifier compares contract options to introspected
+ * options after coercing both sides to strings, so keeping the raw text
+ * here is correct.
+ *
+ * Returns `undefined` when the input is null/empty (no WITH clause).
+ */
+export function parsePgReloptions(
+  reloptions: readonly string[] | null,
+  indexName: string,
+): Record<string, string> | undefined {
+  if (!reloptions || reloptions.length === 0) {
+    return undefined;
+  }
+  const result: Record<string, string> = {};
+  for (const entry of reloptions) {
+    const eq = entry.indexOf('=');
+    if (eq === -1) {
+      throw new Error(
+        `Postgres introspection: malformed reloption entry "${entry}" on index "${indexName}" (expected "key=value")`,
+      );
+    }
+    const key = entry.slice(0, eq);
+    const value = entry.slice(eq + 1);
+    result[key] = value;
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function groupBy<T, K extends keyof T>(items: readonly T[], key: K): Map<T[K], T[]> {
+  const map = new Map<T[K], T[]>();
+  for (const item of items) {
+    const groupKey = item[key];
+    let group = map.get(groupKey);
+    if (!group) {
+      group = [];
+      map.set(groupKey, group);
+    }
+    group.push(item);
+  }
+  return map;
+}
