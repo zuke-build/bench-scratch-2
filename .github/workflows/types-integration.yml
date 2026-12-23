@@ -209,7 +209,7 @@ jobs:
                       rm -rf "$dir"
                       ln -s "$GITHUB_WORKSPACE/eslint" "$dir"
                   done
-                  yarn build
+                  npm run build
 
             - name: Run TSC
               working-directory: html-eslint/packages/eslint-plugin
