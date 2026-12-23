@@ -51,3 +51,5 @@ export type { InferRequestType, InferResponseType, ClientRequestOptions } from '
  * Hono framework for building web applications.
  */
 export { Hono }
+
+// Another comment.
