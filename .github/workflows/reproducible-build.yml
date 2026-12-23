@@ -1,0 +1,67 @@
+name: Reproducible build
+
+on:
+  pull_request:
+    branches: [v1.x]
+    paths:
+      - lib/**
+      - index.js
+      - index.d.ts
+      - index.d.cts
+      - package.json
+      - package-lock.json
+      - rollup.config.js
+      - gulpfile.js
+      - scripts/axios-build-instance.js
+
+permissions:
+  contents: read
+
+jobs:
+  compare-builds:
+    name: Compare two clean builds
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Setup node
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24.x
+      - name: Build twice from clean installs
+        run: |
+          set -euo pipefail
+          mkdir -p reproducibility-diff
+          for n in 1 2; do
+            rm -rf node_modules dist
+            npm ci --ignore-scripts --cache "$RUNNER_TEMP/npm-cache-$n"
+            npm run build
+            mv dist "reproducibility-diff/build-$n"
+          done
+      - name: Compare the two dist directories
+        id: compare
+        run: |
+          set -uo pipefail
+          # diff exits 0 when identical, 1 when different and 2 on trouble.
+          # Only 2 fails the step: differences are reported through the artifact.
+          rc=0
+          diff -r reproducibility-diff/build-1 reproducibility-diff/build-2 > reproducibility-diff/diff.txt || rc=$?
+          case "$rc" in
+            0) echo "differs=false" >> "$GITHUB_OUTPUT"; echo "dist directories are identical" ;;
+            1)
+              echo "differs=true" >> "$GITHUB_OUTPUT"
+              diff -rq reproducibility-diff/build-1 reproducibility-diff/build-2 > reproducibility-diff/summary.txt || true
+              echo "dist directories differ; see the reproducibility-diff artifact"
+              ;;
+            *) echo "diff failed with exit code $rc" >&2; exit "$rc" ;;
+          esac
+      - name: Upload reproducibility diff
+        if: steps.compare.outputs.differs == 'true'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: reproducibility-diff
+          path: reproducibility-diff/
+          if-no-files-found: error
+          retention-days: 7
