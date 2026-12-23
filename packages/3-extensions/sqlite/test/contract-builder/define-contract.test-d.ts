@@ -1,0 +1,30 @@
+import { expectTypeOf } from 'vitest';
+import { defineContract, field, model } from '../../src/exports/contract-builder';
+
+// @ts-expect-error — capabilities are contributed by components, not authoring input
+defineContract({ capabilities: { sql: { lateral: true } } });
+
+const result = defineContract({});
+expectTypeOf(result.target).toEqualTypeOf<'sqlite'>();
+expectTypeOf(result.targetFamily).toEqualTypeOf<'sql'>();
+
+const textColumn = {
+  codecId: 'sql/char@1' as const,
+  nativeType: 'character varying' as const,
+  typeParams: {},
+};
+const withModel = defineContract({
+  models: {
+    User: model('User', { fields: { id: field.column(textColumn).id() } }),
+  },
+});
+expectTypeOf(withModel.target).toEqualTypeOf<'sqlite'>();
+expectTypeOf(withModel.models.User).not.toBeNever();
+
+const withFactory = defineContract({}, ({ model: m, field: f }) => ({
+  models: {
+    Post: m('Post', { fields: { id: f.id.uuidv4() } }),
+  },
+}));
+expectTypeOf(withFactory.target).toEqualTypeOf<'sqlite'>();
+expectTypeOf(withFactory.models.Post).not.toBeNever();

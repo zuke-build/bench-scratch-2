@@ -1,0 +1,116 @@
+import type { Contract, ContractMarkerRecord } from '@prisma-next/contract/types';
+import type {
+  AdapterInstance,
+  DriverInstance,
+  ExtensionInstance,
+  FamilyInstance,
+  TargetBoundComponentDescriptor,
+  TargetInstance,
+} from '../shared/framework-components';
+import type {
+  SignDatabaseResult,
+  VerifyDatabaseResult,
+  VerifyDatabaseSchemaResult,
+} from './control-result-types';
+
+export interface ControlFamilyInstance<TFamilyId extends string, TSchemaIR>
+  extends FamilyInstance<TFamilyId> {
+  /**
+   * The family seam-of-record for on-disk contract reads. Structurally
+   * validates the JSON envelope and hydrates IR-class instances via the
+   * per-target ContractSerializer. The single named entry point every
+   * CLI on-disk read crosses (TML-2536) — `as Contract` casts in
+   * production package sources are a serializer-bypass smell guarded by
+   * `pnpm lint:no-contract-cast`.
+   */
+  deserializeContract(contractJson: unknown): Contract;
+
+  verify(options: {
+    readonly driver: ControlDriverInstance<TFamilyId, string>;
+    readonly contract: unknown;
+    readonly expectedTargetId: string;
+    readonly contractPath: string;
+    readonly configPath?: string;
+  }): Promise<VerifyDatabaseResult>;
+
+  /**
+   * Verify a contract against an already-introspected schema slice.
+   *
+   * Callers that need to verify against the live database compose
+   * {@link introspect} + `verifySchema` directly; the family
+   * interface deliberately exposes the introspection step so callers
+   * can pre-project the schema (e.g. the aggregate verifier projects
+   * each member's claimed slice via
+   * {@link import('@prisma-next/migration-tools/aggregate').projectSchemaToSpace}).
+   *
+   * Synchronous — no I/O. Idempotent.
+   */
+  verifySchema(options: {
+    readonly contract: unknown;
+    readonly schema: TSchemaIR;
+    readonly strict: boolean;
+    readonly frameworkComponents: ReadonlyArray<TargetBoundComponentDescriptor<TFamilyId, string>>;
+  }): VerifyDatabaseSchemaResult;
+
+  sign(options: {
+    readonly driver: ControlDriverInstance<TFamilyId, string>;
+    readonly contract: unknown;
+    readonly contractPath: string;
+    readonly configPath?: string;
+  }): Promise<SignDatabaseResult>;
+
+  /**
+   * Reads the contract marker for `space` from the database, returning
+   * `null` if no marker row exists for that space (or if the marker
+   * table itself is missing).
+   *
+   * `space` is required at every call site so the type system surfaces
+   * every place that needs to thread the value: callers in single-app
+   * paths pass {@link import('./control-spaces').APP_SPACE_ID}
+   * (`'app'`); per-extension callers pass the extension's space id.
+   * Defaulting at the family-interface level was a silent bug door —
+   * it let multi-space-aware callers forget to pass `space` and
+   * collapse onto the app's marker row.
+   *
+   * Families whose underlying storage doesn't yet support per-space
+   * markers (Mongo, today) accept `space` for interface conformance and
+   * reject any non-`APP_SPACE_ID` value rather than silently ignoring
+   * it; see the family-specific implementation for details.
+   */
+  readMarker(options: {
+    readonly driver: ControlDriverInstance<TFamilyId, string>;
+    readonly space: string;
+  }): Promise<ContractMarkerRecord | null>;
+
+  /**
+   * Reads every marker row keyed by `space`. Used by the per-space
+   * verifier to detect orphan marker rows and marker-vs-on-disk drift.
+   * Returns an empty map when the marker table does not yet exist.
+   */
+  readAllMarkers(options: {
+    readonly driver: ControlDriverInstance<TFamilyId, string>;
+  }): Promise<ReadonlyMap<string, ContractMarkerRecord>>;
+
+  introspect(options: {
+    readonly driver: ControlDriverInstance<TFamilyId, string>;
+    readonly contract?: unknown;
+  }): Promise<TSchemaIR>;
+}
+
+export interface ControlTargetInstance<TFamilyId extends string, TTargetId extends string>
+  extends TargetInstance<TFamilyId, TTargetId> {}
+
+export interface ControlAdapterInstance<TFamilyId extends string, TTargetId extends string>
+  extends AdapterInstance<TFamilyId, TTargetId> {}
+
+export interface ControlDriverInstance<TFamilyId extends string, TTargetId extends string>
+  extends DriverInstance<TFamilyId, TTargetId> {
+  query<Row = Record<string, unknown>>(
+    sql: string,
+    params?: readonly unknown[],
+  ): Promise<{ readonly rows: Row[] }>;
+  close(): Promise<void>;
+}
+
+export interface ControlExtensionInstance<TFamilyId extends string, TTargetId extends string>
+  extends ExtensionInstance<TFamilyId, TTargetId> {}
