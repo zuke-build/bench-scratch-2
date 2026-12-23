@@ -1,0 +1,13 @@
+{
+  "from": null,
+  "to": "sha256:850e136dcb5371712f81b3296a31e4e502fd8ebb9e9ff8a7cdec72f93fc50fe5",
+  "labels": [],
+  "providedInvariants": ["cipherstash:install-eql-bundle-v1"],
+  "createdAt": "2026-05-09T03:42:56.902Z",
+  "hints": {
+    "used": [],
+    "applied": [],
+    "plannerVersion": "2.0.0"
+  },
+  "migrationHash": "sha256:3ee020eef3e21f811870afe2bedef03e73329194c3a934be56f72b79c5107ede"
+}

@@ -1,0 +1,13 @@
+{
+  "from": null,
+  "to": "sha256:107ce92788984cad3aff9ee860e328048f14e156869ae418ba9ec96f31d6f4df",
+  "labels": [],
+  "providedInvariants": ["feature-flags:create-feature_flag-v1"],
+  "createdAt": "2026-05-09T04:27:33.360Z",
+  "hints": {
+    "used": [],
+    "applied": [],
+    "plannerVersion": "2.0.0"
+  },
+  "migrationHash": "sha256:92c23bf03d8c091f92b0f6cd436d6329f20da8b51e6b85637aff19d74e8b5650"
+}

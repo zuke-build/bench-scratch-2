@@ -1,0 +1,65 @@
+import type { Contract, ContractModel } from '@prisma-next/contract/types';
+import { describe, expect, it } from 'vitest';
+import type { SqlStorage } from '../src/types';
+
+type AssertExtends<T, U> = T extends U ? true : never;
+
+describe('domain type compatibility', () => {
+  describe('Contract<SqlStorage> extends Contract', () => {
+    it('type-level assertion', () => {
+      const _proof: AssertExtends<Contract<SqlStorage>, Contract> = true;
+      expect(_proof).toBe(true);
+    });
+  });
+
+  describe('domain fields accessible on ContractModel', () => {
+    it('ContractModel fields are accessible via index signature', () => {
+      type FieldsFromModel = ContractModel['fields'];
+
+      const fields: FieldsFromModel = {
+        id: { nullable: false, type: { kind: 'scalar', codecId: 'pg/int4@1' } },
+      };
+      expect(fields.id.nullable).toBe(false);
+      expect(fields.id.type.kind).toBe('scalar');
+      expect(fields.id.type.codecId).toBe('pg/int4@1');
+    });
+  });
+
+  describe('roots accessible on Contract<SqlStorage>', () => {
+    it('roots field exists on Contract<SqlStorage>', () => {
+      type Roots = Contract<SqlStorage>['roots'];
+      const roots: Roots = { users: 'User' };
+      expect(roots.users).toBe('User');
+    });
+  });
+
+  describe('concrete typed contract preserves literal types', () => {
+    it('literal types flow through the intersection', () => {
+      type ExampleModels = {
+        readonly User: {
+          readonly fields: {
+            readonly name: {
+              readonly nullable: true;
+              readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+            };
+          };
+          readonly relations: Record<string, never>;
+          readonly storage: {
+            readonly table: 'user';
+            readonly fields: { readonly name: { readonly column: 'display_name' } };
+          };
+        };
+      };
+
+      type ExampleContract = Contract<SqlStorage, ExampleModels>;
+
+      type NameField = ExampleContract['models']['User']['fields']['name'];
+
+      const _nullable: NameField['nullable'] = true;
+      const _codecId: NameField['type']['codecId'] = 'pg/text@1';
+
+      expect(_nullable).toBe(true);
+      expect(_codecId).toBe('pg/text@1');
+    });
+  });
+});
