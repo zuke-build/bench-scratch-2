@@ -1,0 +1,169 @@
+name: Publish to npm
+
+# Source-of-truth model:
+#   The version comes from the root `package.json` `version` field.
+#   Maintainers advance it via `pnpm bump-minor` (see
+#   docs/oss/versioning.md). This workflow can never publish a version
+#   other than what is committed at HEAD.
+#
+# Trigger model:
+#   - push to `main` with the root `version` unchanged → publish
+#     `<base>-dev.N` under dist-tag `dev`.
+#   - push to `main` with the root `version` changed   → publish `<base>`
+#     under dist-tag `latest` and create a GitHub Release. This is how a
+#     merged `chore(release): ...` PR auto-ships.
+#   - workflow_dispatch                                 → publish `<base>`
+#     under the chosen dist-tag (default `latest`); also the dry-run path.
+
+on:
+  push:
+    branches: [main]
+    tags: ["!**"]
+  workflow_dispatch:
+    inputs:
+      dist-tag:
+        description: "npm dist-tag (e.g., latest, dev, beta)"
+        required: true
+        default: "latest"
+        type: string
+      dry-run:
+        description: "Dry-run only (build + pack + lint, no npm publish, no GitHub Release)."
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish packages to npm
+    runs-on: ubuntu-24.04
+    # Only `main` may produce a real publish. A dry-run dispatch is permitted
+    # from any branch so maintainers can validate the pipeline (build + pack +
+    # publish-dep gate + `pnpm publish --dry-run`) before merging changes that
+    # touch publishing. The dry-run path performs no registry writes and skips
+    # the GitHub Release step, so non-main runs cannot affect production state.
+    if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.event.inputs.dry-run == 'true') }}
+    permissions:
+      contents: write # Required to create the GitHub Release + tag for stable publishes
+      id-token: write # Required for npm OIDC Trusted Publishing
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # Need history reaching `github.event.before` so `determine-version.ts`
+          # can compare the root `package.json` version at that ref to HEAD and
+          # decide whether this push is a release bump (publish `latest`) or a
+          # routine commit (publish `dev`). A multi-commit push can place
+          # `before` arbitrarily far back, so fetch the full history.
+          fetch-depth: 0
+
+      - name: Setup mise
+        uses: jdx/mise-action@1648a7812b9aeae629881980618f079932869151 # v4.0.1
+        with:
+          cache: true
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@91ab88e2619ed1f46221f0ba42d1492c02baf788 # v6.0.6
+
+      - name: Configure npm
+        run: pnpm config set registry https://registry.npmjs.org
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Determine version
+        id: version
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          INPUT_DIST_TAG: ${{ github.event.inputs.dist-tag }}
+          # `before` is the ref `main` pointed at before this push.
+          # `determine-version.ts` reads the root `package.json` at that ref
+          # to detect release bumps. Empty for `workflow_dispatch`, which
+          # the script also handles.
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: node scripts/determine-version.ts
+
+      - name: Set package versions
+        run: node scripts/set-version.ts "${{ steps.version.outputs.version }}"
+
+      - name: Build packages
+        run: pnpm build
+
+      # Publish-time gate: packs every publishable workspace package and
+      # verifies the resolved package.json contains no `workspace:*` or
+      # `catalog:` dependency specifiers. `pnpm publish` rewrites these on
+      # its own, but `npm publish` (and some CI flows) don't — and a single
+      # leaked specifier breaks downstream installs. This gate fails the
+      # publish before anything reaches the registry.
+      - name: Check publish dependency specifiers
+        run: pnpm check:publish-deps
+
+      # Publish-time gate: ensures every substrate change since the previous
+      # `v[0-9]*` tag is accompanied by a matching upgrade-instructions
+      # directory in the user-skill / extension-upgrade-skill packages, and
+      # that any newly added entries land in the in-flight transition
+      # directory. See `scripts/check-upgrade-coverage.mjs`.
+      - name: Check upgrade-instruction coverage
+        run: pnpm check:upgrade-coverage --mode publish
+
+      # Both publish paths fan out across `PUBLISH_CONCURRENCY` workers
+      # (default 8) via `scripts/publish-packages.mjs`. `pnpm -r publish` is
+      # intentionally serialized (it rejects `--workspace-concurrency`
+      # outright), and the per-package npm upload + Sigstore signing
+      # round-trips dominate wall-clock time, so serial publish of ~60
+      # packages takes 5–10 minutes on CI. Fanning out brings it down by
+      # close to the concurrency factor while staying well below npm's
+      # informal abuse thresholds.
+
+      # Dry-run path: exercises the full publish pipeline (pack, validate
+      # tarball contents, dependency rewriting) without touching the npm
+      # registry. Use from any branch via `workflow_dispatch` to validate
+      # changes that affect publishing before merging.
+      - name: Publish packages (dry-run)
+        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.dry-run == 'true' }}
+        run: node scripts/publish-packages.mjs --tag "${{ steps.version.outputs.tag }}" --dry-run
+
+      # NODE_AUTH_TOKEN is intentionally NOT set. npm detects the OIDC environment
+      # (id-token: write) and authenticates via Trusted Publishing automatically.
+      # Setting NODE_AUTH_TOKEN to any value -- even empty string -- would block OIDC.
+      #
+      # Enable npm provenance attestations for each published package.
+      # This requires a public source repository (npm rejects provenance from private repos).
+      - name: Publish packages
+        if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.dry-run != 'true' }}
+        env:
+          NPM_CONFIG_PROVENANCE: "true"
+        run: node scripts/publish-packages.mjs --tag "${{ steps.version.outputs.tag }}"
+
+      # Emit a GitHub Release for stable publishes only (dist-tag `latest`).
+      # Dev / PR / beta builds publish to npm but do not produce a Release —
+      # those would drown out the changelog signal. The Release is created at
+      # $GITHUB_SHA so the tag points at the same commit the publish ran from.
+      # `--generate-notes` populates the body from merged-PR titles since the
+      # previous release tag (auto-discovered).
+      #
+      # Idempotent on workflow rerun: if a Release for `v$VERSION` already exists
+      # (e.g. a previous run published to npm but failed before this step), edit
+      # it in place rather than re-creating it. `gh release edit` doesn't support
+      # `--generate-notes`, so on rerun the existing notes are preserved — that's
+      # the right trade-off versus failing the rerun outright.
+      - name: Create GitHub Release for stable publishes
+        if: ${{ steps.version.outputs.tag == 'latest' && (github.event_name != 'workflow_dispatch' || github.event.inputs.dry-run != 'true') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            gh release edit "v$VERSION" \
+              --target "$GITHUB_SHA" \
+              --title "v$VERSION"
+          else
+            gh release create "v$VERSION" \
+              --target "$GITHUB_SHA" \
+              --title "v$VERSION" \
+              --generate-notes
+          fi

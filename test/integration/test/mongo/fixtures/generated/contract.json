@@ -1,0 +1,254 @@
+{
+  "schemaVersion": "1",
+  "targetFamily": "mongo",
+  "target": "mongo",
+  "profileHash": "sha256:840de65fba7eb950a31487f74ee420b9c21205f38bce58579026747e0264e840",
+  "roots": {
+    "tasks": "Task",
+    "users": "User"
+  },
+  "models": {
+    "Address": {
+      "fields": {
+        "city": {
+          "nullable": false,
+          "type": {
+            "codecId": "mongo/string@1",
+            "kind": "scalar"
+          }
+        },
+        "street": {
+          "nullable": false,
+          "type": {
+            "codecId": "mongo/string@1",
+            "kind": "scalar"
+          }
+        },
+        "zip": {
+          "nullable": false,
+          "type": {
+            "codecId": "mongo/string@1",
+            "kind": "scalar"
+          }
+        }
+      },
+      "owner": "User",
+      "relations": {},
+      "storage": {}
+    },
+    "Bug": {
+      "base": "Task",
+      "fields": {
+        "severity": {
+          "nullable": false,
+          "type": {
+            "codecId": "mongo/string@1",
+            "kind": "scalar"
+          }
+        }
+      },
+      "relations": {},
+      "storage": {
+        "collection": "tasks"
+      }
+    },
+    "Comment": {
+      "fields": {
+        "_id": {
+          "nullable": false,
+          "type": {
+            "codecId": "mongo/objectId@1",
+            "kind": "scalar"
+          }
+        },
+        "createdAt": {
+          "nullable": false,
+          "type": {
+            "codecId": "mongo/date@1",
+            "kind": "scalar"
+          }
+        },
+        "text": {
+          "nullable": false,
+          "type": {
+            "codecId": "mongo/string@1",
+            "kind": "scalar"
+          }
+        }
+      },
+      "owner": "Task",
+      "relations": {},
+      "storage": {}
+    },
+    "Feature": {
+      "base": "Task",
+      "fields": {
+        "priority": {
+          "nullable": false,
+          "type": {
+            "codecId": "mongo/string@1",
+            "kind": "scalar"
+          }
+        },
+        "targetRelease": {
+          "nullable": false,
+          "type": {
+            "codecId": "mongo/string@1",
+            "kind": "scalar"
+          }
+        }
+      },
+      "relations": {},
+      "storage": {
+        "collection": "tasks"
+      }
+    },
+    "Task": {
+      "discriminator": {
+        "field": "type"
+      },
+      "fields": {
+        "_id": {
+          "nullable": false,
+          "type": {
+            "codecId": "mongo/objectId@1",
+            "kind": "scalar"
+          }
+        },
+        "assigneeId": {
+          "nullable": false,
+          "type": {
+            "codecId": "mongo/objectId@1",
+            "kind": "scalar"
+          }
+        },
+        "title": {
+          "nullable": false,
+          "type": {
+            "codecId": "mongo/string@1",
+            "kind": "scalar"
+          }
+        },
+        "type": {
+          "nullable": false,
+          "type": {
+            "codecId": "mongo/string@1",
+            "kind": "scalar"
+          }
+        }
+      },
+      "relations": {
+        "assignee": {
+          "cardinality": "N:1",
+          "on": {
+            "localFields": [
+              "assigneeId"
+            ],
+            "targetFields": [
+              "_id"
+            ]
+          },
+          "to": "User"
+        },
+        "comments": {
+          "cardinality": "1:N",
+          "to": "Comment"
+        }
+      },
+      "storage": {
+        "collection": "tasks",
+        "relations": {
+          "comments": {
+            "field": "comments"
+          }
+        }
+      },
+      "variants": {
+        "Bug": {
+          "value": "bug"
+        },
+        "Feature": {
+          "value": "feature"
+        }
+      }
+    },
+    "User": {
+      "fields": {
+        "_id": {
+          "nullable": false,
+          "type": {
+            "codecId": "mongo/objectId@1",
+            "kind": "scalar"
+          }
+        },
+        "email": {
+          "nullable": false,
+          "type": {
+            "codecId": "mongo/string@1",
+            "kind": "scalar"
+          }
+        },
+        "name": {
+          "nullable": false,
+          "type": {
+            "codecId": "mongo/string@1",
+            "kind": "scalar"
+          }
+        }
+      },
+      "relations": {
+        "addresses": {
+          "cardinality": "1:N",
+          "to": "Address"
+        }
+      },
+      "storage": {
+        "collection": "users",
+        "relations": {
+          "addresses": {
+            "field": "addresses"
+          }
+        }
+      }
+    }
+  },
+  "storage": {
+    "collections": {
+      "tasks": {
+        "kind": "mongo-collection"
+      },
+      "users": {
+        "indexes": [
+          {
+            "keys": [
+              {
+                "direction": 1,
+                "field": "email"
+              }
+            ],
+            "kind": "mongo-index",
+            "unique": true
+          }
+        ],
+        "kind": "mongo-collection",
+        "options": {
+          "collation": {
+            "kind": "mongo-collation-options",
+            "locale": "en",
+            "strength": 2
+          },
+          "kind": "mongo-collection-options"
+        }
+      }
+    },
+    "storageHash": "sha256:b09d2fcb1959b566aaa597d86d84e834db396431d5134a983ff3a600908c6786"
+  },
+  "capabilities": {},
+  "extensionPacks": {},
+  "meta": {},
+  "_generated": {
+    "warning": "⚠️  GENERATED FILE - DO NOT EDIT",
+    "message": "This file is automatically generated by \"prisma-next contract emit\".",
+    "regenerate": "To regenerate, run: prisma-next contract emit"
+  }
+}

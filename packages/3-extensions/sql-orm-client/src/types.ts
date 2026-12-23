@@ -1,0 +1,1165 @@
+import type { Contract } from '@prisma-next/contract/types';
+import type { AnnotationValue, OperationKind } from '@prisma-next/framework-components/runtime';
+import type {
+  ExtractCodecTypes,
+  ExtractQueryOperationTypes,
+  SqlStorage,
+  StorageColumn,
+  StorageTable,
+} from '@prisma-next/sql-contract/types';
+import {
+  type AnyExpression,
+  BinaryExpr,
+  type BinaryOp,
+  type CodecRef,
+  type CodecTrait,
+  ListExpression,
+  NullCheckExpr,
+  OrderByItem,
+  ParamRef,
+} from '@prisma-next/sql-relational-core/ast';
+import type { Expression } from '@prisma-next/sql-relational-core/expression';
+import type { ExecutionContext } from '@prisma-next/sql-relational-core/query-lane-context';
+import type { ComputeColumnJsType, RuntimeScope } from '@prisma-next/sql-relational-core/types';
+import type { RowSelection } from './collection-internal-types';
+
+export type AggregateFn = 'count' | 'sum' | 'avg' | 'min' | 'max';
+
+export interface IncludeScalar<Result> extends RowSelection<Result> {
+  readonly kind: 'includeScalar';
+  readonly fn: AggregateFn;
+  readonly column?: string;
+  readonly state: CollectionState;
+}
+
+export interface IncludeRowsBranch {
+  readonly kind: 'rows';
+  readonly state: CollectionState;
+}
+
+export interface IncludeScalarBranch {
+  readonly kind: 'scalar';
+  readonly selector: IncludeScalar<unknown>;
+}
+
+export type IncludeCombineBranch = IncludeRowsBranch | IncludeScalarBranch;
+
+export interface IncludeCombine<ResultShape extends Record<string, unknown>>
+  extends RowSelection<ResultShape> {
+  readonly kind: 'includeCombine';
+  readonly branches: Readonly<Record<string, IncludeCombineBranch>>;
+}
+
+export interface IncludeExpr {
+  readonly relationName: string;
+  readonly relatedModelName: string;
+  readonly relatedTableName: string;
+  readonly targetColumn: string;
+  readonly localColumn: string;
+  readonly cardinality: RelationCardinalityTag | undefined;
+  readonly nested: CollectionState;
+  readonly scalar: IncludeScalar<unknown> | undefined;
+  readonly combine: Readonly<Record<string, IncludeCombineBranch>> | undefined;
+}
+
+export interface CollectionState {
+  readonly filters: readonly AnyExpression[];
+  readonly includes: readonly IncludeExpr[];
+  readonly orderBy: readonly OrderByItem[] | undefined;
+  readonly cursor: Readonly<Record<string, unknown>> | undefined;
+  readonly distinct: readonly string[] | undefined;
+  readonly distinctOn: readonly string[] | undefined;
+  readonly selectedFields: readonly string[] | undefined;
+  readonly limit: number | undefined;
+  readonly offset: number | undefined;
+  readonly variantName: string | undefined;
+  /**
+   * Annotations attached to this query at terminal-call time.
+   * Populated transiently by terminal methods (`first`, `all`, `create`,
+   * etc.) just before dispatch — `Collection` itself has no chainable
+   * `.annotate()`. Stored as a `Map<namespace, AnnotationValue>` so
+   * duplicate namespaces last-write-win. Empty on a fresh state.
+   */
+  readonly annotations: ReadonlyMap<string, AnnotationValue<unknown, OperationKind>>;
+}
+
+export function emptyState(): CollectionState {
+  return {
+    filters: [],
+    includes: [],
+    orderBy: undefined,
+    cursor: undefined,
+    distinct: undefined,
+    distinctOn: undefined,
+    selectedFields: undefined,
+    limit: undefined,
+    offset: undefined,
+    variantName: undefined,
+    annotations: new Map(),
+  };
+}
+
+export interface CollectionTypeState {
+  readonly hasOrderBy: boolean;
+  readonly hasWhere: boolean;
+  readonly hasUniqueFilter: boolean;
+  readonly variantName: string | undefined;
+}
+
+export type RelationCardinalityTag = '1:1' | 'N:1' | '1:N' | 'M:N';
+
+export type DefaultCollectionTypeState = {
+  readonly hasOrderBy: false;
+  readonly hasWhere: false;
+  readonly hasUniqueFilter: false;
+  readonly variantName: undefined;
+};
+
+export interface RuntimeConnection extends RuntimeScope {
+  release?(): Promise<void>;
+  transaction?(): Promise<RuntimeTransaction>;
+}
+
+export interface RuntimeTransaction extends RuntimeScope {
+  commit?(): Promise<void>;
+  rollback?(): Promise<void>;
+}
+
+export interface RuntimeQueryable extends RuntimeScope {
+  connection?(): Promise<RuntimeConnection>;
+  transaction?(): Promise<RuntimeTransaction>;
+}
+
+export interface CollectionContext<TContract extends Contract<SqlStorage>> {
+  readonly runtime: RuntimeQueryable;
+  readonly context: ExecutionContext<TContract>;
+}
+
+export type ComparisonMethodFns<T> = {
+  eq(value: T): AnyExpression;
+  neq(value: T): AnyExpression;
+  gt(value: T): AnyExpression;
+  lt(value: T): AnyExpression;
+  gte(value: T): AnyExpression;
+  lte(value: T): AnyExpression;
+  like(pattern: string): AnyExpression;
+  in(values: readonly T[]): AnyExpression;
+  notIn(values: readonly T[]): AnyExpression;
+  isNull(): AnyExpression;
+  isNotNull(): AnyExpression;
+  asc(): OrderByItem;
+  desc(): OrderByItem;
+};
+
+/**
+ * Trait-gated comparison methods. Only methods whose required traits are all present in `Traits` are included.
+ *
+ * - `traits: []` → always available (isNull, isNotNull)
+ */
+export type ComparisonMethods<T, Traits> = {
+  [K in keyof ComparisonMethodsMeta as [ComparisonMethodsMeta[K]['traits'][number]] extends [Traits]
+    ? K
+    : never]: ComparisonMethodFns<T>[K];
+};
+
+type QueryOperationReturnTraits<
+  Returns,
+  TCodecTypes extends Record<string, unknown>,
+> = Returns extends { readonly codecId: infer Id extends string }
+  ? Id extends keyof TCodecTypes
+    ? TCodecTypes[Id] extends { readonly traits: infer Traits }
+      ? Traits
+      : never
+    : never
+  : never;
+
+type QueryOperationReturnJsType<
+  Returns,
+  TCodecTypes extends Record<string, unknown>,
+> = Returns extends { readonly codecId: infer Id extends string; readonly nullable: infer N }
+  ? Id extends keyof TCodecTypes
+    ? TCodecTypes[Id] extends { readonly output: infer O }
+      ? N extends true
+        ? O | null
+        : O
+      : unknown
+    : unknown
+  : unknown;
+
+type IsBooleanReturn<Returns, TCodecTypes extends Record<string, unknown>> = Returns extends {
+  readonly codecId: infer Id extends string;
+}
+  ? Id extends keyof TCodecTypes
+    ? TCodecTypes[Id] extends { readonly traits: infer T }
+      ? 'boolean' extends T
+        ? true
+        : false
+      : false
+    : false
+  : false;
+
+/**
+ * Extract the `{codecId, nullable}` spec carried inside an `Expression<T>`. Used to recover the op's return spec from its impl signature so the pre-existing `QueryOperationReturn*` helpers can consume it unchanged.
+ */
+type SpecOf<E> = E extends Expression<infer T> ? T : never;
+
+type ImplReturnSpec<Impl> = Impl extends (...args: never[]) => infer Ret ? SpecOf<Ret> : never;
+
+/**
+ * Builds the ORM column-method signature for an operation.
+ *
+ * - User args: drops the impl's first parameter (the column is bound at access time) and forwards the rest unchanged. Each remaining arg keeps its authored `CodecExpression` / `TraitExpression` shape — so callers can pass a raw JS value, another column handle (which itself implements `Expression`), or `null` when nullable.
+ * - Return: predicate ops (boolean-traited return) yield `AnyExpression`; non-predicate ops yield `ComparisonMethods<JsType, Traits>` of the return codec.
+ */
+type QueryOperationMethod<Op, TCodecTypes extends Record<string, unknown>> = Op extends {
+  readonly impl: (...args: never[]) => unknown;
+}
+  ? Op['impl'] extends (first: never, ...rest: infer UserArgs extends readonly unknown[]) => unknown
+    ? ImplReturnSpec<Op['impl']> extends infer Returns
+      ? IsBooleanReturn<Returns, TCodecTypes> extends true
+        ? (...args: UserArgs) => AnyExpression
+        : (
+            ...args: UserArgs
+          ) => ComparisonMethods<
+            QueryOperationReturnJsType<Returns, TCodecTypes>,
+            QueryOperationReturnTraits<Returns, TCodecTypes>
+          >
+      : never
+    : never
+  : never;
+
+/**
+ * Tests whether an operation's `self` dispatch hint reaches a field with the given codec identity. Codec hints match by identity; trait hints match when every required trait is present in the field codec's trait set.
+ */
+type OpMatchesField<Op, CodecId extends string, CT extends Record<string, unknown>> = Op extends {
+  readonly self: infer Self;
+}
+  ? Self extends { readonly codecId: CodecId }
+    ? true
+    : Self extends { readonly traits: infer RequiredTraits extends readonly string[] }
+      ? CodecId extends keyof CT
+        ? CT[CodecId] extends { readonly traits: infer FieldTraits }
+          ? [RequiredTraits[number]] extends [FieldTraits]
+            ? true
+            : false
+          : false
+        : false
+      : false
+  : false;
+
+type FieldOperations<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  FieldName extends string,
+> =
+  FieldCodecId<TContract, ModelName, FieldName> extends infer CodecId extends string
+    ? ExtractQueryOperationTypes<TContract> extends infer AllOps
+      ? {
+          [OpName in keyof AllOps & string as OpMatchesField<
+            AllOps[OpName],
+            CodecId,
+            ExtractCodecTypes<TContract>
+          > extends true
+            ? OpName
+            : never]: QueryOperationMethod<AllOps[OpName], ExtractCodecTypes<TContract>>;
+        }
+      : unknown
+    : unknown;
+
+function param(codec: CodecRef | undefined, value: unknown): ParamRef {
+  if (codec === undefined) return ParamRef.of(value);
+  return ParamRef.of(value, { codec });
+}
+
+function paramList(codec: CodecRef | undefined, values: readonly unknown[]): ListExpression {
+  return ListExpression.of(values.map((value) => param(codec, value)));
+}
+
+// never[] is intentional: factories have heterogeneous signatures (value: unknown, values: readonly unknown[], pattern: string, etc.) but are only called through the typed ComparisonMethodFns interface, never through this type directly.
+type MethodFactory = (
+  left: AnyExpression,
+  codec: CodecRef | undefined,
+) => (...args: never[]) => unknown;
+
+type ComparisonMethodMeta = {
+  readonly traits: readonly CodecTrait[];
+  readonly create: MethodFactory;
+};
+
+function scalarComparisonMethod(op: BinaryOp) {
+  return ((left, codec) => (value: unknown) => {
+    if (value === null && (op === 'eq' || op === 'neq')) {
+      return op === 'eq' ? NullCheckExpr.isNull(left) : NullCheckExpr.isNotNull(left);
+    }
+    return new BinaryExpr(op, left, param(codec, value));
+  }) satisfies MethodFactory;
+}
+
+function listComparisonMethod(op: BinaryOp) {
+  return ((left, codec) => (values: readonly unknown[]) =>
+    new BinaryExpr(op, left, paramList(codec, values))) satisfies MethodFactory;
+}
+
+/**
+ * Declares trait requirements and runtime factory for each comparison method.
+ *
+ * - `traits: []` means "no trait required" — always available
+ * - Multi-trait: `traits: ['equality', 'order']` means BOTH traits are required
+ */
+export const COMPARISON_METHODS_META = {
+  eq: {
+    traits: ['equality'],
+    create: scalarComparisonMethod('eq'),
+  },
+  neq: {
+    traits: ['equality'],
+    create: scalarComparisonMethod('neq'),
+  },
+  in: {
+    traits: ['equality'],
+    create: listComparisonMethod('in'),
+  },
+  notIn: {
+    traits: ['equality'],
+    create: listComparisonMethod('notIn'),
+  },
+  gt: {
+    traits: ['order'],
+    create: scalarComparisonMethod('gt'),
+  },
+  lt: {
+    traits: ['order'],
+    create: scalarComparisonMethod('lt'),
+  },
+  gte: {
+    traits: ['order'],
+    create: scalarComparisonMethod('gte'),
+  },
+  lte: {
+    traits: ['order'],
+    create: scalarComparisonMethod('lte'),
+  },
+  like: {
+    traits: ['textual'],
+    create: scalarComparisonMethod('like'),
+  },
+  asc: {
+    traits: ['order'],
+    create: (left) => () => OrderByItem.asc(left),
+  },
+  desc: {
+    traits: ['order'],
+    create: (left) => () => OrderByItem.desc(left),
+  },
+  isNull: {
+    traits: [],
+    create: (left) => () => NullCheckExpr.isNull(left),
+  },
+  isNotNull: {
+    traits: [],
+    create: (left) => () => NullCheckExpr.isNotNull(left),
+  },
+} as const satisfies Record<keyof ComparisonMethodFns<unknown>, ComparisonMethodMeta>;
+
+type ComparisonMethodsMeta = typeof COMPARISON_METHODS_META;
+
+export type RelationPredicate<TContract extends Contract<SqlStorage>, ModelName extends string> = (
+  model: ModelAccessor<TContract, ModelName>,
+) => AnyExpression;
+
+export type RelationPredicateInput<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+> = RelationPredicate<TContract, ModelName> | Record<string, unknown>;
+
+export type RelationFilterAccessor<
+  TContract extends Contract<SqlStorage>,
+  RelatedModelName extends string,
+> = {
+  some(predicate?: RelationPredicateInput<TContract, RelatedModelName>): AnyExpression;
+  every(predicate: RelationPredicateInput<TContract, RelatedModelName>): AnyExpression;
+  none(predicate?: RelationPredicateInput<TContract, RelatedModelName>): AnyExpression;
+};
+
+type ScalarModelAccessor<TContract extends Contract<SqlStorage>, ModelName extends string> = {
+  [K in keyof FieldsOf<TContract, ModelName> & string]: Expression<{
+    codecId: FieldCodecId<TContract, ModelName, K>;
+    nullable: FieldNullable<TContract, ModelName, K>;
+  }> &
+    ComparisonMethods<FieldJsType<TContract, ModelName, K>, FieldTraits<TContract, ModelName, K>> &
+    FieldOperations<TContract, ModelName, K>;
+};
+
+type RelationModelAccessor<TContract extends Contract<SqlStorage>, ModelName extends string> = {
+  [K in RelationNames<TContract, ModelName>]: RelationFilterAccessor<
+    TContract,
+    RelatedModelName<TContract, ModelName, K> & string
+  >;
+};
+
+export type ModelAccessor<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+> = ScalarModelAccessor<TContract, ModelName> & RelationModelAccessor<TContract, ModelName>;
+
+export type DefaultModelRow<TContract extends Contract<SqlStorage>, ModelName extends string> = {
+  [K in keyof FieldsOf<TContract, ModelName> & string]: FieldJsType<TContract, ModelName, K>;
+};
+
+type Simplify<T> = { [K in keyof T]: T[K] } & {};
+
+type VariantRow<TContract extends Contract<SqlStorage>, ModelName extends string> =
+  ModelDef<TContract, ModelName> extends {
+    readonly discriminator: { readonly field: infer DiscField extends string };
+    readonly variants: infer V;
+  }
+    ? V extends Record<string, { readonly value: string }>
+      ? {
+          [VK in keyof V]: VK extends string & keyof ModelsOf<TContract>
+            ? Simplify<
+                Omit<DefaultModelRow<TContract, ModelName>, DiscField> &
+                  DefaultModelRow<TContract, VK> &
+                  Record<DiscField, V[VK]['value']>
+              >
+            : never;
+        }[keyof V]
+      : DefaultModelRow<TContract, ModelName>
+    : DefaultModelRow<TContract, ModelName>;
+
+export type InferRootRow<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+> = VariantRow<TContract, ModelName>;
+
+export type VariantNames<TContract extends Contract<SqlStorage>, ModelName extends string> =
+  ModelDef<TContract, ModelName> extends {
+    readonly variants: infer V extends Record<string, unknown>;
+  }
+    ? keyof V & string
+    : never;
+
+export type VariantModelRow<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  VariantName extends string,
+> =
+  ModelDef<TContract, ModelName> extends {
+    readonly discriminator: { readonly field: infer DiscField extends string };
+    readonly variants: infer V;
+  }
+    ? V extends Record<string, { readonly value: string }>
+      ? VariantName extends keyof V & string & keyof ModelsOf<TContract>
+        ? Simplify<
+            Omit<DefaultModelRow<TContract, ModelName>, DiscField> &
+              DefaultModelRow<TContract, VariantName> &
+              Record<DiscField, V[VariantName]['value']>
+          >
+        : DefaultModelRow<TContract, ModelName>
+      : DefaultModelRow<TContract, ModelName>
+    : DefaultModelRow<TContract, ModelName>;
+
+declare const aggregateResultBrand: unique symbol;
+
+export interface AggregateSelector<Result> {
+  readonly kind: 'aggregate';
+  readonly fn: AggregateFn;
+  readonly column?: string;
+  readonly [aggregateResultBrand]?: Result;
+}
+
+export type AggregateSpec = Record<string, AggregateSelector<unknown>>;
+
+export type AggregateResult<Spec extends AggregateSpec> = {
+  [K in keyof Spec]: Spec[K] extends AggregateSelector<infer Result> ? Result : never;
+};
+
+export interface AggregateBuilder<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+> {
+  count(): AggregateSelector<number>;
+  sum<FieldName extends NumericFieldNames<TContract, ModelName>>(
+    field: FieldName,
+  ): AggregateSelector<number | null>;
+  avg<FieldName extends NumericFieldNames<TContract, ModelName>>(
+    field: FieldName,
+  ): AggregateSelector<number | null>;
+  min<FieldName extends NumericFieldNames<TContract, ModelName>>(
+    field: FieldName,
+  ): AggregateSelector<number | null>;
+  max<FieldName extends NumericFieldNames<TContract, ModelName>>(
+    field: FieldName,
+  ): AggregateSelector<number | null>;
+}
+
+export type HavingComparisonMethods<T> = Pick<
+  ComparisonMethods<T, 'equality' | 'order'>,
+  'eq' | 'neq' | 'gt' | 'lt' | 'gte' | 'lte'
+>;
+
+export interface HavingBuilder<TContract extends Contract<SqlStorage>, ModelName extends string> {
+  count(): HavingComparisonMethods<number>;
+  sum<FieldName extends NumericFieldNames<TContract, ModelName>>(
+    field: FieldName,
+  ): HavingComparisonMethods<number | null>;
+  avg<FieldName extends NumericFieldNames<TContract, ModelName>>(
+    field: FieldName,
+  ): HavingComparisonMethods<number | null>;
+  min<FieldName extends NumericFieldNames<TContract, ModelName>>(
+    field: FieldName,
+  ): HavingComparisonMethods<number | null>;
+  max<FieldName extends NumericFieldNames<TContract, ModelName>>(
+    field: FieldName,
+  ): HavingComparisonMethods<number | null>;
+}
+
+export type ShorthandWhereFilter<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+> = Partial<{
+  [K in keyof DefaultModelRow<TContract, ModelName> & string]:
+    | DefaultModelRow<TContract, ModelName>[K]
+    | null
+    | undefined;
+}>;
+
+type ModelsOf<TContract extends Contract<SqlStorage>> =
+  TContract['models'] extends Record<string, unknown> ? TContract['models'] : Record<string, never>;
+
+type ModelDef<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+> = ModelName extends keyof ModelsOf<TContract> ? ModelsOf<TContract>[ModelName] : never;
+
+type FieldsOf<TContract extends Contract<SqlStorage>, ModelName extends string> =
+  ModelDef<TContract, ModelName> extends { readonly fields: infer F }
+    ? F extends Record<string, unknown>
+      ? F
+      : Record<string, never>
+    : Record<string, never>;
+
+type ModelStorageFields<TContract extends Contract<SqlStorage>, ModelName extends string> =
+  ModelDef<TContract, ModelName> extends {
+    readonly storage: { readonly fields: infer Fields };
+  }
+    ? Fields extends Record<string, { readonly column: string }>
+      ? Fields
+      : never
+    : never;
+
+type ModelFieldToColumnMap<TContract extends Contract<SqlStorage>, ModelName extends string> =
+  ModelStorageFields<TContract, ModelName> extends infer Fields
+    ? Fields extends Record<string, { readonly column: string }>
+      ? { readonly [F in keyof Fields]: Fields[F]['column'] }
+      : never
+    : never;
+
+type FieldToColumnMapSafe<TContract extends Contract<SqlStorage>, ModelName extends string> =
+  ModelFieldToColumnMap<TContract, ModelName> extends Record<string, string>
+    ? ModelFieldToColumnMap<TContract, ModelName>
+    : never;
+
+type ModelTableName<TContract extends Contract<SqlStorage>, ModelName extends string> =
+  ModelDef<TContract, ModelName> extends {
+    readonly storage: { readonly table: infer T extends string };
+  }
+    ? T
+    : never;
+
+type FieldColumnName<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  FieldName extends string,
+> = (FieldToColumnMapSafe<TContract, ModelName> extends never
+  ? FieldName
+  : FieldName extends keyof FieldToColumnMapSafe<TContract, ModelName>
+    ? FieldToColumnMapSafe<TContract, ModelName>[FieldName]
+    : FieldName) &
+  string;
+
+type ResolvedStorageColumn<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  FieldName extends string,
+> =
+  ModelTableName<TContract, ModelName> extends infer TableName extends string
+    ? FieldColumnName<TContract, ModelName, FieldName> extends infer ColName extends string
+      ? TContract['storage']['tables'] extends Record<
+          string,
+          { readonly columns: Record<string, unknown> }
+        >
+        ? TableName extends keyof TContract['storage']['tables']
+          ? ColName extends keyof TContract['storage']['tables'][TableName]['columns']
+            ? TContract['storage']['tables'][TableName]['columns'][ColName] extends StorageColumn
+              ? TContract['storage']['tables'][TableName]['columns'][ColName]
+              : never
+            : never
+          : never
+        : never
+      : never
+    : never;
+
+type FieldStorageJsType<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  FieldName extends string,
+> =
+  ResolvedStorageColumn<TContract, ModelName, FieldName> extends infer Col extends StorageColumn
+    ? ComputeColumnJsType<
+        TContract,
+        ModelTableName<TContract, ModelName> & string,
+        FieldColumnName<TContract, ModelName, FieldName> & string,
+        Col,
+        ExtractCodecTypes<TContract>
+      >
+    : never;
+
+type FieldJsType<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  FieldName extends string,
+> = [FieldStorageJsType<TContract, ModelName, FieldName>] extends [never]
+  ? unknown
+  : FieldStorageJsType<TContract, ModelName, FieldName>;
+
+type FieldStorageColumn<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  FieldName extends string,
+> = ResolvedStorageColumn<TContract, ModelName, FieldName>;
+
+type FieldCodecId<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  FieldName extends string,
+> =
+  FieldStorageColumn<TContract, ModelName, FieldName> extends {
+    readonly codecId: infer Id extends string;
+  }
+    ? Id
+    : never;
+
+type FieldNullable<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  FieldName extends string,
+> =
+  FieldStorageColumn<TContract, ModelName, FieldName> extends {
+    readonly nullable: infer N extends boolean;
+  }
+    ? N
+    : false;
+
+type FieldTraits<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  FieldName extends string,
+> =
+  FieldCodecId<TContract, ModelName, FieldName> extends infer Id extends string
+    ? Id extends keyof ExtractCodecTypes<TContract>
+      ? ExtractCodecTypes<TContract>[Id] extends { readonly traits: infer T }
+        ? T
+        : never
+      : never
+    : never;
+
+export type NumericFieldNames<TContract extends Contract<SqlStorage>, ModelName extends string> = {
+  [K in keyof DefaultModelRow<TContract, ModelName> & string]: 'numeric' extends FieldTraits<
+    TContract,
+    ModelName,
+    K
+  >
+    ? K
+    : never;
+}[keyof DefaultModelRow<TContract, ModelName> & string];
+
+type ExecutionDefaultEntry<TContract extends Contract<SqlStorage>> =
+  TContract['execution'] extends {
+    readonly mutations: {
+      readonly defaults: infer Defaults;
+    };
+  }
+    ? Defaults extends ReadonlyArray<unknown>
+      ? Defaults[number]
+      : never
+    : never;
+
+type HasExecutionCreateDefault<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  FieldName extends string,
+> = [
+  Extract<
+    ExecutionDefaultEntry<TContract>,
+    {
+      readonly ref: {
+        readonly table: ModelTableName<TContract, ModelName>;
+        readonly column: FieldColumnName<TContract, ModelName, FieldName>;
+      };
+      readonly onCreate?: unknown;
+    }
+  >,
+] extends [never]
+  ? false
+  : true;
+
+type IsOptionalCreateField<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  FieldName extends string,
+> =
+  FieldStorageColumn<TContract, ModelName, FieldName> extends infer Column
+    ? Column extends StorageColumn
+      ? Column['nullable'] extends true
+        ? true
+        : Column extends { readonly default: unknown }
+          ? true
+          : HasExecutionCreateDefault<TContract, ModelName, FieldName>
+      : HasExecutionCreateDefault<TContract, ModelName, FieldName>
+    : HasExecutionCreateDefault<TContract, ModelName, FieldName>;
+
+type CreateFieldNames<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+> = keyof DefaultModelRow<TContract, ModelName> & string;
+
+type RequiredCreateFieldNames<TContract extends Contract<SqlStorage>, ModelName extends string> = {
+  [K in CreateFieldNames<TContract, ModelName>]-?: IsOptionalCreateField<
+    TContract,
+    ModelName,
+    K
+  > extends true
+    ? never
+    : K;
+}[CreateFieldNames<TContract, ModelName>];
+
+type OptionalCreateFieldNames<TContract extends Contract<SqlStorage>, ModelName extends string> = {
+  [K in CreateFieldNames<TContract, ModelName>]-?: IsOptionalCreateField<
+    TContract,
+    ModelName,
+    K
+  > extends true
+    ? K
+    : never;
+}[CreateFieldNames<TContract, ModelName>];
+
+export type CreateInput<TContract extends Contract<SqlStorage>, ModelName extends string> = Pick<
+  DefaultModelRow<TContract, ModelName>,
+  RequiredCreateFieldNames<TContract, ModelName>
+> &
+  Partial<
+    Pick<DefaultModelRow<TContract, ModelName>, OptionalCreateFieldNames<TContract, ModelName>>
+  > &
+  RelationMutationFields<TContract, ModelName>;
+
+type IsPolymorphicBase<TContract extends Contract<SqlStorage>, ModelName extends string> =
+  ModelDef<TContract, ModelName> extends {
+    readonly discriminator: unknown;
+    readonly variants: Record<string, unknown>;
+  }
+    ? true
+    : false;
+
+type DiscriminatorFieldName<TContract extends Contract<SqlStorage>, ModelName extends string> =
+  ModelDef<TContract, ModelName> extends {
+    readonly discriminator: { readonly field: infer F extends string };
+  }
+    ? F
+    : never;
+
+export type VariantCreateInput<
+  TContract extends Contract<SqlStorage>,
+  BaseModelName extends string,
+  VariantName extends string,
+> = Omit<CreateInput<TContract, BaseModelName>, DiscriminatorFieldName<TContract, BaseModelName>> &
+  CreateInput<TContract, VariantName>;
+
+export type ResolvedCreateInput<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  VName extends string | undefined,
+> =
+  IsPolymorphicBase<TContract, ModelName> extends true
+    ? VName extends string
+      ? VariantCreateInput<TContract, ModelName, VName>
+      : never
+    : CreateInput<TContract, ModelName>;
+
+type ModelStorageTableDef<TContract extends Contract<SqlStorage>, ModelName extends string> =
+  ModelTableName<TContract, ModelName> extends infer TableName extends string
+    ? TContract['storage']['tables'] extends Record<string, unknown>
+      ? TableName extends keyof TContract['storage']['tables']
+        ? TContract['storage']['tables'][TableName]
+        : never
+      : never
+    : never;
+
+type PrimaryKeyConstraintColumns<TContract extends Contract<SqlStorage>, ModelName extends string> =
+  ModelStorageTableDef<TContract, ModelName> extends {
+    readonly primaryKey: { readonly columns: infer Columns extends readonly string[] };
+  }
+    ? Columns
+    : never;
+
+type UniqueConstraintColumns<TContract extends Contract<SqlStorage>, ModelName extends string> =
+  ModelStorageTableDef<TContract, ModelName> extends {
+    readonly uniques: infer Uniques;
+  }
+    ? Uniques extends ReadonlyArray<infer Unique>
+      ? Unique extends { readonly columns: infer Columns extends readonly string[] }
+        ? Columns
+        : never
+      : never
+    : never;
+
+type FieldNameForColumn<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  ColumnName extends string,
+> = {
+  [K in keyof DefaultModelRow<TContract, ModelName> & string]: FieldColumnName<
+    TContract,
+    ModelName,
+    K
+  > extends ColumnName
+    ? K
+    : never;
+}[keyof DefaultModelRow<TContract, ModelName> & string] extends infer Matched
+  ? Matched extends string
+    ? Matched
+    : ColumnName
+  : ColumnName;
+
+type RowValueForField<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  FieldName extends string,
+> = FieldName extends keyof DefaultModelRow<TContract, ModelName>
+  ? DefaultModelRow<TContract, ModelName>[FieldName]
+  : unknown;
+
+type CriterionFromConstraintColumns<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  Columns extends readonly string[],
+> = string extends Columns[number]
+  ? Record<string, unknown>
+  : {
+      [C in Columns[number] as FieldNameForColumn<TContract, ModelName, C>]: RowValueForField<
+        TContract,
+        ModelName,
+        FieldNameForColumn<TContract, ModelName, C>
+      >;
+    };
+
+type ConstraintColumnsUnion<TContract extends Contract<SqlStorage>, ModelName extends string> =
+  | PrimaryKeyConstraintColumns<TContract, ModelName>
+  | UniqueConstraintColumns<TContract, ModelName>;
+
+export type UniqueConstraintCriterion<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+> =
+  ConstraintColumnsUnion<TContract, ModelName> extends infer Columns
+    ? Columns extends readonly string[]
+      ? CriterionFromConstraintColumns<TContract, ModelName, Columns>
+      : never
+    : never;
+
+type RelationConnectCriterion<TContract extends Contract<SqlStorage>, ModelName extends string> = [
+  UniqueConstraintCriterion<TContract, ModelName>,
+] extends [never]
+  ? Record<string, unknown>
+  : UniqueConstraintCriterion<TContract, ModelName>;
+
+export interface RelationMutationCreate<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+> {
+  readonly kind: 'create';
+  readonly data: readonly MutationCreateInput<TContract, ModelName>[];
+}
+
+export interface RelationMutationConnect<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+> {
+  readonly kind: 'connect';
+  readonly criteria: readonly RelationConnectCriterion<TContract, ModelName>[];
+}
+
+export interface RelationMutationDisconnect<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+> {
+  readonly kind: 'disconnect';
+  readonly criteria?: readonly RelationConnectCriterion<TContract, ModelName>[];
+}
+
+export type RelationMutation<TContract extends Contract<SqlStorage>, ModelName extends string> =
+  | RelationMutationCreate<TContract, ModelName>
+  | RelationMutationConnect<TContract, ModelName>
+  | RelationMutationDisconnect<TContract, ModelName>;
+
+export interface RelationMutator<TContract extends Contract<SqlStorage>, ModelName extends string> {
+  create(
+    data: MutationCreateInput<TContract, ModelName>,
+  ): RelationMutationCreate<TContract, ModelName>;
+  create(
+    data: readonly MutationCreateInput<TContract, ModelName>[],
+  ): RelationMutationCreate<TContract, ModelName>;
+  connect(
+    criterion: RelationConnectCriterion<TContract, ModelName>,
+  ): RelationMutationConnect<TContract, ModelName>;
+  connect(
+    criteria: readonly RelationConnectCriterion<TContract, ModelName>[],
+  ): RelationMutationConnect<TContract, ModelName>;
+  disconnect(): RelationMutationDisconnect<TContract, ModelName>;
+  disconnect(
+    criteria: readonly RelationConnectCriterion<TContract, ModelName>[],
+  ): RelationMutationDisconnect<TContract, ModelName>;
+}
+
+type RelationMutationCallback<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  RelName extends RelationNames<TContract, ModelName>,
+> = (
+  mutator: RelationMutator<TContract, RelatedModelName<TContract, ModelName, RelName> & string>,
+) => RelationMutation<TContract, RelatedModelName<TContract, ModelName, RelName> & string>;
+
+type RelationMutationFields<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+> = Partial<{
+  [K in RelationNames<TContract, ModelName>]: RelationMutationCallback<TContract, ModelName, K>;
+}>;
+
+type AllModelRelationEntries<TContract extends Contract<SqlStorage>> = {
+  [M in keyof ModelsOf<TContract>]: ModelsOf<TContract>[M] extends {
+    readonly relations: infer R extends Record<string, unknown>;
+  }
+    ? R[keyof R]
+    : never;
+}[keyof ModelsOf<TContract>];
+
+type RelationDefWithTargetFields = {
+  readonly to: string;
+  readonly on: {
+    readonly targetFields: readonly string[];
+  };
+};
+
+type ChildForeignKeyFieldNames<TContract extends Contract<SqlStorage>, ModelName extends string> =
+  Extract<AllModelRelationEntries<TContract>, RelationDefWithTargetFields> extends infer Relation
+    ? Relation extends {
+        readonly to: ModelName;
+        readonly on: {
+          readonly targetFields: infer Fields extends readonly string[];
+        };
+      }
+      ? Fields[number]
+      : never
+    : never;
+
+type NestedOptionalCreateFieldNames<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+> =
+  | OptionalCreateFieldNames<TContract, ModelName>
+  | Extract<
+      ChildForeignKeyFieldNames<TContract, ModelName>,
+      CreateFieldNames<TContract, ModelName>
+    >;
+
+type NestedRequiredCreateFieldNames<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+> = Exclude<
+  CreateFieldNames<TContract, ModelName>,
+  NestedOptionalCreateFieldNames<TContract, ModelName>
+>;
+
+type NestedCreateInput<TContract extends Contract<SqlStorage>, ModelName extends string> = Pick<
+  DefaultModelRow<TContract, ModelName>,
+  NestedRequiredCreateFieldNames<TContract, ModelName>
+> &
+  Partial<
+    Pick<
+      DefaultModelRow<TContract, ModelName>,
+      NestedOptionalCreateFieldNames<TContract, ModelName>
+    >
+  >;
+
+type AtLeastOne<T> = keyof T extends never
+  ? never
+  : {
+      [K in keyof T]-?: Pick<T, K> & Partial<Omit<T, K>>;
+    }[keyof T];
+
+export type MutationCreateInput<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+> = NestedCreateInput<TContract, ModelName> & RelationMutationFields<TContract, ModelName>;
+
+export type MutationCreateInputWithRelations<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+> = NestedCreateInput<TContract, ModelName> &
+  AtLeastOne<RelationMutationFields<TContract, ModelName>>;
+
+export type MutationUpdateInput<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+> = Partial<DefaultModelRow<TContract, ModelName>> & RelationMutationFields<TContract, ModelName>;
+
+type ModelRelations<TContract extends Contract<SqlStorage>, ModelName extends string> =
+  ModelDef<TContract, ModelName> extends { readonly relations: infer R }
+    ? R extends Record<string, unknown>
+      ? R
+      : Record<string, never>
+    : Record<string, never>;
+
+type ExactRecord<T> =
+  T extends Record<string, unknown>
+    ? string extends keyof T
+      ? Record<string, never>
+      : T
+    : Record<string, never>;
+
+export type RelationsOf<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+> = ExactRecord<ModelRelations<TContract, ModelName>>;
+
+export type RelationNames<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+> = (string extends keyof RelationsOf<TContract, ModelName>
+  ? never
+  : keyof RelationsOf<TContract, ModelName>) &
+  string;
+
+type RelationModelName<Relation> = Relation extends { readonly to: infer To extends string }
+  ? To
+  : never;
+
+export type RelatedModelName<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  RelName extends string,
+> =
+  RelationsOf<TContract, ModelName> extends infer Rels
+    ? Rels extends Record<string, unknown>
+      ? RelName extends keyof Rels
+        ? RelationModelName<Rels[RelName]>
+        : never
+      : never
+    : never;
+
+type RelationCardinalityFromRelation<Relation> = Relation extends {
+  readonly cardinality: infer Cardinality extends RelationCardinalityTag;
+}
+  ? Cardinality
+  : '1:N';
+
+export type RelationCardinality<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  RelName extends string,
+> =
+  RelationsOf<TContract, ModelName> extends infer Rels
+    ? Rels extends Record<string, unknown>
+      ? RelName extends keyof Rels
+        ? RelationCardinalityFromRelation<Rels[RelName]>
+        : '1:N'
+      : '1:N'
+    : '1:N';
+
+type RelationLocalFieldColumns<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  Relation,
+> = Relation extends {
+  readonly on: { readonly localFields: infer Fields extends readonly string[] };
+}
+  ? MapFieldsToColumns<TContract, ModelName, Fields>
+  : readonly [];
+
+type MapFieldsToColumns<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  Fields extends readonly string[],
+> = Fields extends readonly [infer Head extends string, ...infer Tail extends string[]]
+  ? readonly [
+      FieldColumnName<TContract, ModelName, Head>,
+      ...MapFieldsToColumns<TContract, ModelName, Tail>,
+    ]
+  : readonly [];
+
+type AnyColumnNullable<
+  Columns extends Record<string, StorageColumn>,
+  ColNames extends readonly string[],
+> = ColNames extends readonly [infer Head extends string, ...infer Tail extends string[]]
+  ? Head extends keyof Columns
+    ? Columns[Head]['nullable'] extends true
+      ? true
+      : AnyColumnNullable<Columns, Tail>
+    : true
+  : false;
+
+type HasForeignKeyForCols<
+  FKs extends readonly unknown[],
+  Cols extends readonly string[],
+> = FKs extends readonly [infer Head, ...infer Tail extends unknown[]]
+  ? Head extends { readonly columns: Cols }
+    ? true
+    : HasForeignKeyForCols<Tail, Cols>
+  : false;
+
+type IsFkSideOfRelation<
+  Table extends StorageTable,
+  ParentCols extends readonly string[],
+> = Table extends { readonly foreignKeys: infer FKs extends readonly unknown[] }
+  ? HasForeignKeyForCols<FKs, ParentCols>
+  : false;
+
+type IsToOneRelationNullable<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  RelName extends string,
+> =
+  ModelTableName<TContract, ModelName> extends infer TableName extends string
+    ? TableName extends keyof TContract['storage']['tables']
+      ? TContract['storage']['tables'][TableName] extends infer Table extends StorageTable
+        ? RelationsOf<TContract, ModelName> extends infer Rels extends Record<string, unknown>
+          ? RelName extends keyof Rels
+            ? RelationLocalFieldColumns<
+                TContract,
+                ModelName,
+                Rels[RelName]
+              > extends infer Cols extends readonly string[]
+              ? IsFkSideOfRelation<Table, Cols> extends true
+                ? AnyColumnNullable<Table['columns'], Cols>
+                : true
+              : true
+            : true
+          : true
+        : true
+      : true
+    : true;
+
+export type IncludeRelationValue<
+  TContract extends Contract<SqlStorage>,
+  ModelName extends string,
+  RelName extends string,
+  IncludedRow,
+> =
+  RelationCardinality<TContract, ModelName, RelName> extends '1:1' | 'N:1'
+    ? IsToOneRelationNullable<TContract, ModelName, RelName> extends true
+      ? IncludedRow | null
+      : IncludedRow
+    : IncludedRow[];
+
+export type CollectionModelName<TContract extends Contract<SqlStorage>> =
+  keyof ModelsOf<TContract> & string;
