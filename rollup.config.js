@@ -77,7 +77,7 @@ const nodeCjsExternal = (id) => {
 
 export default async () => {
   const year = new Date().getFullYear();
-  const banner = `/*! Axios v${lib.version} Copyright (c) ${year} ${lib.author} and contributors ${Date.now()} */`;
+  const banner = `/*! Axios v${lib.version} Copyright (c) ${year} ${lib.author} and contributors */`;
 
   return [
     // browser ESM bundle for CDN

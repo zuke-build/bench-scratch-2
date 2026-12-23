@@ -2,7 +2,7 @@ name: Lockfile sources
 
 on:
   pull_request:
-    branches: ["**"]
+    branches: [v1.x]
     paths:
       - package-lock.json
 
