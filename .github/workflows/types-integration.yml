@@ -204,9 +204,12 @@ jobs:
             - name: Install Packages (html-eslint)
               working-directory: html-eslint
               run: |
-                  npm install --legacy-peer-deps
-                  npm install --no-save --legacy-peer-deps ../eslint
-                  npm run build
+                  yarn install --immutable
+                  find . -type d -path '*/node_modules/eslint' -prune -print0 | while IFS= read -r -d '' dir; do
+                      rm -rf "$dir"
+                      ln -s "$GITHUB_WORKSPACE/eslint" "$dir"
+                  done
+                  yarn build
 
             - name: Run TSC
               working-directory: html-eslint/packages/eslint-plugin
