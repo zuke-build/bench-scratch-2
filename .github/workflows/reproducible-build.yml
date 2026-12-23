@@ -1,0 +1,85 @@
+name: Reproducible build
+
+on:
+  pull_request:
+    branches: [v1.x]
+    paths:
+      - 'lib/**'
+      - 'index.js'
+      - 'index.d.ts'
+      - 'index.d.cts'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'rollup.config.js'
+      - 'gulpfile.js'
+      - 'scripts/axios-build-instance.js'
+      - 'webpack.config.js'
+      - 'tsconfig.json'
+      - '.github/workflows/reproducible-build.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare-builds:
+    name: Compare two clean builds
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Setup node
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24.x
+      - name: Build twice from clean installs and compare dist
+        id: compare
+        env:
+          WORK_DIR: ${{ runner.temp }}/reproducibility
+        run: |
+          set -euo pipefail
+
+          # Removes node_modules and dist, reinstalls from the lockfile and builds.
+          build_from_clean() {
+            local out="$1"
+            rm -rf node_modules dist
+            npm ci --ignore-scripts
+            npm run build
+            rm -rf "$out"
+            cp -a dist "$out"
+          }
+
+          rm -rf "$WORK_DIR"
+          mkdir -p "$WORK_DIR/reproducibility-diff"
+
+          build_from_clean "$WORK_DIR/first"
+          build_from_clean "$WORK_DIR/second"
+
+          # diff exits 0 when the trees match, 1 when they differ and 2 on error.
+          status=0
+          diff -rq "$WORK_DIR/first" "$WORK_DIR/second" > "$WORK_DIR/reproducibility-diff/summary.txt" || status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "The two builds are identical."
+            echo "differ=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$status" -ne 1 ]; then
+            exit "$status"
+          fi
+
+          echo "The two builds differ. Uploading reproducibility-diff." >&2
+          diff -ru "$WORK_DIR/first" "$WORK_DIR/second" > "$WORK_DIR/reproducibility-diff/dist.diff" || true
+          cat "$WORK_DIR/reproducibility-diff/summary.txt"
+          echo "differ=true" >> "$GITHUB_OUTPUT"
+      - name: Upload reproducibility-diff artifact
+        if: steps.compare.outputs.differ == 'true'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: reproducibility-diff
+          path: ${{ runner.temp }}/reproducibility/reproducibility-diff
+          if-no-files-found: error
+          retention-days: 14
