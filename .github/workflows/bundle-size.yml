@@ -1,0 +1,86 @@
+name: Bundle size
+
+on:
+  pull_request:
+    branches: [v1.x]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  bundle-size:
+    name: Compare gzipped bundle size
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # Needed to create or update the PR comment. Fork PRs get a read-only
+      # token, so the comment step below is skipped for them.
+      pull-requests: write
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24.x
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build project
+        run: npm run build
+
+      - name: Measure pull request bundles
+        run: node scripts/bundle-size.mjs measure . > "$RUNNER_TEMP/pr.json"
+
+      - name: Fetch latest 1.x release from npm
+        id: baseline
+        run: |
+          set -eu
+          version="$(node scripts/bundle-size.mjs latest-1x)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/baseline"
+          # Pack outside the repo so the repo's .npmrc and files are not involved.
+          cd "$RUNNER_TEMP/baseline"
+          npm pack "axios@$version" --silent
+          tar -xzf "axios-$version.tgz"
+
+      - name: Measure latest 1.x bundles
+        run: node scripts/bundle-size.mjs measure "$RUNNER_TEMP/baseline/package" > "$RUNNER_TEMP/base.json"
+
+      - name: Render report
+        env:
+          BASE_VERSION: ${{ steps.baseline.outputs.version }}
+        run: |
+          node scripts/bundle-size.mjs render "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/base.json" "$BASE_VERSION" > "$RUNNER_TEMP/report.md"
+          cat "$RUNNER_TEMP/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment on pull request
+        # Fork PRs cannot be commented on with this token; the report is still
+        # in the job summary above, so skip the comment instead of failing.
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -eu
+          body_file="$RUNNER_TEMP/report.md"
+          marker='<!-- axios-bundle-size -->'
+          existing="$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" \
+            --jq ".[] | select(.body | contains(\"$marker\")) | .id" | head -n 1)"
+          if [ -n "$existing" ]; then
+            gh api --method PATCH "repos/$REPO/issues/comments/$existing" -F "body=@$body_file" > /dev/null
+          else
+            gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments" -F "body=@$body_file" > /dev/null
+          fi
