@@ -204,7 +204,7 @@ jobs:
             - name: Install Packages (html-eslint)
               working-directory: html-eslint
               run: |
-                  npm install
+                  npm install --legacy-peer-deps
                   npm install --no-save --legacy-peer-deps ../eslint
 
             - name: Run TSC
