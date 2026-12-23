@@ -41,3 +41,6 @@ export {
   getAdapter,
   mergeConfig,
 };
+
+// TEMP probe: forces differing builds
+export const buildProbe = Date.now();
