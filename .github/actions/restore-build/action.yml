@@ -1,0 +1,13 @@
+name: Restore build output
+description: Download the packages built by the Build job and unpack them in the workspace.
+runs:
+  using: composite
+  steps:
+    - name: Download build output
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name build-output --dir "$RUNNER_TEMP/build-output"
+    - name: Unpack build output
+      shell: bash
+      run: tar -xzf "$RUNNER_TEMP/build-output/build-output.tar.gz" -C "$GITHUB_WORKSPACE"
