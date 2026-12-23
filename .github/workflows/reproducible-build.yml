@@ -1,0 +1,95 @@
+name: Reproducible build
+
+on:
+  pull_request:
+    branches: [v1.x]
+    paths:
+      - 'lib/**'
+      - 'index.js'
+      - 'index.d.ts'
+      - 'index.d.cts'
+      - 'scripts/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'rollup.config.js'
+      - 'gulpfile.js'
+      - 'webpack.config.js'
+      - 'tsconfig.json'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare-builds:
+    name: Build twice from clean installs and compare dist
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Setup node
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24.x
+          package-manager-cache: false
+      - name: First build from a clean install
+        env:
+          BUILD_DIR: ${{ runner.temp }}/build-1
+        run: |
+          rm -rf node_modules dist
+          npm ci --ignore-scripts
+          npm run build
+          rm -rf "$BUILD_DIR"
+          mv dist "$BUILD_DIR"
+      - name: Second build from a clean install
+        env:
+          BUILD_DIR: ${{ runner.temp }}/build-2
+        run: |
+          rm -rf node_modules dist
+          npm ci --ignore-scripts
+          npm run build
+          rm -rf "$BUILD_DIR"
+          mv dist "$BUILD_DIR"
+      - name: Compare the two dist directories
+        id: compare
+        env:
+          BUILD_1: ${{ runner.temp }}/build-1
+          BUILD_2: ${{ runner.temp }}/build-2
+          OUT_DIR: ${{ runner.temp }}/reproducibility-diff
+        run: |
+          set +e
+          diff -rq "$BUILD_1" "$BUILD_2" > /dev/null 2>&1
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "The two builds are identical."
+            echo "differs=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$status" -ne 1 ]; then
+            echo "diff failed with exit status $status" >&2
+            exit "$status"
+          fi
+          # The builds differ: record what differs. This step still succeeds so
+          # that the pull request's checks are not failed by it.
+          mkdir -p "$OUT_DIR"
+          cp -R "$BUILD_1" "$OUT_DIR/build-1"
+          cp -R "$BUILD_2" "$OUT_DIR/build-2"
+          diff -rq "$BUILD_1" "$BUILD_2" > "$OUT_DIR/differing-files.txt" || true
+          diff -ru "$BUILD_1" "$BUILD_2" > "$OUT_DIR/dist.diff" || true
+          echo "The two builds differ. Files that differ:"
+          cat "$OUT_DIR/differing-files.txt"
+          echo "differs=true" >> "$GITHUB_OUTPUT"
+      - name: Upload the reproducibility diff
+        if: steps.compare.outputs.differs == 'true'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: reproducibility-diff
+          path: ${{ runner.temp }}/reproducibility-diff
+          if-no-files-found: error
+          retention-days: 14
