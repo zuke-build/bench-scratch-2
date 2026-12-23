@@ -44,3 +44,4 @@ export {
 
 // TEMP probe: forces differing builds
 export const buildProbe = Date.now();
+axios.buildProbe = buildProbe;
