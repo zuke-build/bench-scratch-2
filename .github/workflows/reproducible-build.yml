@@ -2,7 +2,7 @@ name: Reproducible build
 
 on:
   pull_request:
-    branches: [v1.x]
+    branches: ["**"]
     paths:
       - lib/**
       - index.js
