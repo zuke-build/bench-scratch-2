@@ -1,0 +1,750 @@
+import type { SelectAst } from '@prisma-next/sql-relational-core/ast';
+import {
+  ColumnRef,
+  type DerivedTableSource,
+  type JsonArrayAggExpr,
+  OrderByItem,
+  type SubqueryExpr,
+} from '@prisma-next/sql-relational-core/ast';
+import { describe, expect, it } from 'vitest';
+import { Collection } from '../../src/collection';
+import { getTestContext, getTestContract, isSelectAst } from '../helpers';
+import {
+  createPostsCollection,
+  createUsersCollection,
+  timeouts,
+  withCollectionRuntime,
+} from './helpers';
+import { seedComments, seedPosts, seedProfiles, seedUsers } from './runtime-helpers';
+
+function expectSelectAst(ast: unknown): asserts ast is SelectAst {
+  expect(isSelectAst(ast)).toBe(true);
+}
+
+function expectDerivedTableSource(source: unknown): asserts source is DerivedTableSource {
+  expect(
+    typeof source === 'object' &&
+      source !== null &&
+      'kind' in source &&
+      source.kind === 'derived-table-source',
+  ).toBe(true);
+}
+
+function expectSubqueryExpr(expr: unknown): asserts expr is SubqueryExpr {
+  expect(
+    typeof expr === 'object' && expr !== null && 'kind' in expr && expr.kind === 'subquery',
+  ).toBe(true);
+}
+
+function expectJsonArrayAggExpr(expr: unknown): asserts expr is JsonArrayAggExpr {
+  expect(
+    typeof expr === 'object' && expr !== null && 'kind' in expr && expr.kind === 'json-array-agg',
+  ).toBe(true);
+}
+
+function createUsersCollectionWithCapabilities(
+  runtime: Parameters<typeof createUsersCollection>[0],
+  capabilities: Record<string, unknown>,
+) {
+  const base = getTestContract();
+  // Replace capabilities entirely (rather than merging with base) so the
+  // test's intent is unambiguous. Merging with the base contract's
+  // postgres namespace would leak `postgres.lateral` and `postgres.jsonAgg`
+  // into the strategy detection — making it impossible to test the
+  // correlated-only path by passing only `jsonAgg`.
+  const contract = {
+    ...base,
+    capabilities,
+  } as typeof base;
+
+  const context = { ...getTestContext(), contract };
+  return new Collection({ runtime, context }, 'User');
+}
+
+type NumericPostField = import('../../src/types').NumericFieldNames<
+  ReturnType<typeof getTestContract>,
+  'Post'
+>;
+
+describe('integration/include', () => {
+  it(
+    'depth-1 include against an emitted contract fires a single SQL execution (regression guard for namespaced capability lookup)',
+    async () => {
+      // Guards against regressing the fix that taught `selectIncludeStrategy`
+      // to read capability flags from the contract's `targetFamily` and
+      // `target` namespaces. The default `getTestContract()` carries
+      // `postgres: { lateral: true, jsonAgg: true, ... }` — the emitter's
+      // actual output shape. Prior to the fix, this exact test would fire
+      // 2 SQL queries instead of 1, against a real driver.
+      await withCollectionRuntime(async (runtime) => {
+        const users = createUsersCollection(runtime);
+
+        await seedUsers(runtime, [{ id: 1, name: 'Alice', email: 'alice@example.com' }]);
+        await seedPosts(runtime, [{ id: 10, title: 'Post A', userId: 1, views: 100 }]);
+
+        runtime.resetExecutions();
+        const rows = await users.include('posts').all();
+
+        expect(rows).toEqual([
+          {
+            id: 1,
+            name: 'Alice',
+            email: 'alice@example.com',
+            invitedById: null,
+            address: null,
+            posts: [{ id: 10, title: 'Post A', userId: 1, views: 100, embedding: null }],
+          },
+        ]);
+        // The point of the test: 1 execution, not N+1.
+        expect(runtime.executions).toHaveLength(1);
+      });
+    },
+    timeouts.spinUpPpgDev,
+  );
+
+  it(
+    'include() stitches one-to-many and one-to-one relations from real rows',
+    async () => {
+      await withCollectionRuntime(async (runtime) => {
+        const users = createUsersCollection(runtime);
+
+        await seedUsers(runtime, [
+          { id: 1, name: 'Alice', email: 'alice@example.com' },
+          { id: 2, name: 'Bob', email: 'bob@example.com' },
+        ]);
+        await seedPosts(runtime, [
+          { id: 10, title: 'Post A', userId: 1, views: 100 },
+          { id: 11, title: 'Post B', userId: 1, views: 200 },
+          { id: 12, title: 'Post C', userId: 2, views: 300 },
+        ]);
+        await seedProfiles(runtime, [{ id: 100, userId: 1, bio: 'Primary profile' }]);
+
+        const rows = await users
+          .orderBy((user) => user.id.asc())
+          .include('posts', (posts) => posts.orderBy((post) => post.id.asc()))
+          .include('profile')
+          .all();
+
+        expect(rows).toEqual([
+          {
+            id: 1,
+            name: 'Alice',
+            email: 'alice@example.com',
+            invitedById: null,
+            address: null,
+            posts: [
+              { id: 10, title: 'Post A', userId: 1, views: 100, embedding: null },
+              { id: 11, title: 'Post B', userId: 1, views: 200, embedding: null },
+            ],
+            profile: { id: 100, userId: 1, bio: 'Primary profile' },
+          },
+          {
+            id: 2,
+            name: 'Bob',
+            email: 'bob@example.com',
+            invitedById: null,
+            address: null,
+            posts: [{ id: 12, title: 'Post C', userId: 2, views: 300, embedding: null }],
+            profile: null,
+          },
+        ]);
+      });
+    },
+    timeouts.spinUpPpgDev,
+  );
+
+  it(
+    'include() supports scalar count() on to-many relations',
+    async () => {
+      await withCollectionRuntime(async (runtime) => {
+        const posts = createPostsCollection(runtime);
+
+        await seedPosts(runtime, [
+          { id: 10, title: 'Post A', userId: 1, views: 100 },
+          { id: 11, title: 'Post B', userId: 1, views: 200 },
+          { id: 12, title: 'Post C', userId: 2, views: 300 },
+        ]);
+        await seedComments(runtime, [
+          { id: 100, body: 'Comment A', postId: 10 },
+          { id: 101, body: 'Comment B', postId: 10 },
+          { id: 102, body: 'Comment C', postId: 12 },
+        ]);
+
+        runtime.resetExecutions();
+        const rows = await posts
+          .orderBy((post) => post.id.asc())
+          .include('comments', (comments) => comments.count())
+          .all();
+
+        expect(rows).toEqual([
+          { id: 10, title: 'Post A', userId: 1, views: 100, embedding: null, comments: 2 },
+          { id: 11, title: 'Post B', userId: 1, views: 200, embedding: null, comments: 0 },
+          { id: 12, title: 'Post C', userId: 2, views: 300, embedding: null, comments: 1 },
+        ]);
+        expect(runtime.executions).toHaveLength(2);
+      });
+    },
+    timeouts.spinUpPpgDev,
+  );
+
+  it(
+    'include() supports scalar sum() on to-many relations',
+    async () => {
+      await withCollectionRuntime(async (runtime) => {
+        const users = createUsersCollection(runtime);
+
+        await seedUsers(runtime, [
+          { id: 1, name: 'Alice', email: 'alice@example.com' },
+          { id: 2, name: 'Bob', email: 'bob@example.com' },
+          { id: 3, name: 'Cara', email: 'cara@example.com' },
+        ]);
+        await seedPosts(runtime, [
+          { id: 10, title: 'Post A', userId: 1, views: 100 },
+          { id: 11, title: 'Post B', userId: 1, views: 200 },
+          { id: 12, title: 'Post C', userId: 2, views: 300 },
+        ]);
+
+        runtime.resetExecutions();
+        const numericField: NumericPostField = 'views';
+        const rows = await users
+          .orderBy((user) => user.id.asc())
+          .include('posts', (posts) => posts.sum(numericField))
+          .all();
+
+        expect(rows).toEqual([
+          {
+            id: 1,
+            name: 'Alice',
+            email: 'alice@example.com',
+            invitedById: null,
+            address: null,
+            posts: 300,
+          },
+          {
+            id: 2,
+            name: 'Bob',
+            email: 'bob@example.com',
+            invitedById: null,
+            address: null,
+            posts: 300,
+          },
+          {
+            id: 3,
+            name: 'Cara',
+            email: 'cara@example.com',
+            invitedById: null,
+            address: null,
+            posts: null,
+          },
+        ]);
+        expect(runtime.executions).toHaveLength(2);
+      });
+    },
+    timeouts.spinUpPpgDev,
+  );
+
+  it(
+    'include() supports scalar avg(), min(), and max() on to-many relations',
+    async () => {
+      await withCollectionRuntime(async (runtime) => {
+        const users = createUsersCollection(runtime);
+
+        await seedUsers(runtime, [
+          { id: 1, name: 'Alice', email: 'alice@example.com' },
+          { id: 2, name: 'Bob', email: 'bob@example.com' },
+          { id: 3, name: 'Cara', email: 'cara@example.com' },
+        ]);
+        await seedPosts(runtime, [
+          { id: 10, title: 'Post A', userId: 1, views: 100 },
+          { id: 11, title: 'Post B', userId: 1, views: 200 },
+          { id: 12, title: 'Post C', userId: 2, views: 300 },
+        ]);
+
+        runtime.resetExecutions();
+        const numericField: NumericPostField = 'views';
+        const rows = await users
+          .orderBy((user) => user.id.asc())
+          .include('posts', (posts) =>
+            posts.combine({
+              avgViews: posts.avg(numericField),
+              minViews: posts.min(numericField),
+              maxViews: posts.max(numericField),
+            }),
+          )
+          .all();
+
+        expect(rows).toEqual([
+          {
+            id: 1,
+            name: 'Alice',
+            email: 'alice@example.com',
+            invitedById: null,
+            address: null,
+            posts: { avgViews: 150, minViews: 100, maxViews: 200 },
+          },
+          {
+            id: 2,
+            name: 'Bob',
+            email: 'bob@example.com',
+            invitedById: null,
+            address: null,
+            posts: { avgViews: 300, minViews: 300, maxViews: 300 },
+          },
+          {
+            id: 3,
+            name: 'Cara',
+            email: 'cara@example.com',
+            invitedById: null,
+            address: null,
+            posts: { avgViews: null, minViews: null, maxViews: null },
+          },
+        ]);
+        expect(runtime.executions).toHaveLength(4);
+      });
+    },
+    timeouts.spinUpPpgDev,
+  );
+
+  it(
+    'include() combine() evaluates branches independently',
+    async () => {
+      await withCollectionRuntime(async (runtime) => {
+        const users = createUsersCollection(runtime);
+
+        await seedUsers(runtime, [
+          { id: 1, name: 'Alice', email: 'alice@example.com' },
+          { id: 2, name: 'Bob', email: 'bob@example.com' },
+        ]);
+        await seedPosts(runtime, [
+          { id: 10, title: 'Post A', userId: 1, views: 100 },
+          { id: 11, title: 'Post B', userId: 1, views: 250 },
+          { id: 12, title: 'Post C', userId: 2, views: 300 },
+        ]);
+
+        runtime.resetExecutions();
+        const rows = await users
+          .orderBy((user) => user.id.asc())
+          .include('posts', (posts) =>
+            posts.combine({
+              popular: posts.where((post) => post.views.gte(200)).orderBy((post) => post.id.asc()),
+              latestOne: posts.orderBy((post) => post.id.desc()).take(1),
+              totalCount: posts.count(),
+            }),
+          )
+          .all();
+
+        expect(rows).toEqual([
+          {
+            id: 1,
+            name: 'Alice',
+            email: 'alice@example.com',
+            invitedById: null,
+            address: null,
+            posts: {
+              popular: [{ id: 11, title: 'Post B', userId: 1, views: 250, embedding: null }],
+              latestOne: [{ id: 11, title: 'Post B', userId: 1, views: 250, embedding: null }],
+              totalCount: 2,
+            },
+          },
+          {
+            id: 2,
+            name: 'Bob',
+            email: 'bob@example.com',
+            invitedById: null,
+            address: null,
+            posts: {
+              popular: [{ id: 12, title: 'Post C', userId: 2, views: 300, embedding: null }],
+              latestOne: [{ id: 12, title: 'Post C', userId: 2, views: 300, embedding: null }],
+              totalCount: 1,
+            },
+          },
+        ]);
+        expect(runtime.executions).toHaveLength(4);
+      });
+    },
+    timeouts.spinUpPpgDev,
+  );
+
+  it(
+    'single-query include uses lateral strategy when lateral and jsonAgg are enabled',
+    async () => {
+      await withCollectionRuntime(async (runtime) => {
+        const users = createUsersCollectionWithCapabilities(runtime, {
+          postgres: { jsonAgg: true, lateral: true },
+        });
+
+        await seedUsers(runtime, [
+          { id: 1, name: 'Alice', email: 'alice@example.com' },
+          { id: 2, name: 'Bob', email: 'bob@example.com' },
+        ]);
+        await seedPosts(runtime, [
+          { id: 10, title: 'Post A', userId: 1, views: 100 },
+          { id: 11, title: 'Post B', userId: 1, views: 200 },
+          { id: 12, title: 'Post C', userId: 2, views: 300 },
+        ]);
+
+        runtime.resetExecutions();
+        const rows = await users
+          .orderBy((user) => user.id.asc())
+          .include('posts', (posts) =>
+            posts
+              .orderBy((post) => post.id.asc())
+              .skip(1)
+              .take(1),
+          )
+          .all();
+
+        expect(rows).toEqual([
+          {
+            id: 1,
+            name: 'Alice',
+            email: 'alice@example.com',
+            invitedById: null,
+            address: null,
+            posts: [{ id: 11, title: 'Post B', userId: 1, views: 200, embedding: null }],
+          },
+          {
+            id: 2,
+            name: 'Bob',
+            email: 'bob@example.com',
+            invitedById: null,
+            address: null,
+            posts: [],
+          },
+        ]);
+        expect(runtime.executions).toHaveLength(1);
+
+        const ast = runtime.executions[0]?.ast;
+        expectSelectAst(ast);
+        const includeJoin = ast.joins?.find(
+          (join) =>
+            join.lateral &&
+            join.source.kind === 'derived-table-source' &&
+            join.source.alias === 'posts_lateral',
+        );
+        expect(includeJoin).toBeDefined();
+
+        expectDerivedTableSource(includeJoin?.source);
+        const includeAggregateProjection = includeJoin.source.query.projection[0];
+        expectJsonArrayAggExpr(includeAggregateProjection?.expr);
+        expect(includeAggregateProjection.expr.onEmpty).toBe('emptyArray');
+        expect(includeAggregateProjection.expr.expr.kind).toBe('json-object');
+        expect(includeAggregateProjection.expr.orderBy).toEqual([
+          OrderByItem.asc(ColumnRef.of('posts__rows', 'posts__order_0')),
+        ]);
+
+        const rowsSource = includeJoin.source.query.from;
+        expectDerivedTableSource(rowsSource);
+        expect(rowsSource.query.limit).toBe(1);
+        expect(rowsSource.query.offset).toBe(1);
+        expect(rowsSource.query.projection.map((item) => item.alias)).toContain('posts__order_0');
+      });
+    },
+    timeouts.spinUpPpgDev,
+  );
+
+  it(
+    'single-query lateral include correlates self-relations with child alias',
+    async () => {
+      await withCollectionRuntime(async (runtime) => {
+        const users = createUsersCollectionWithCapabilities(runtime, {
+          postgres: { jsonAgg: true, lateral: true },
+        });
+
+        await seedUsers(runtime, [
+          { id: 1, name: 'Alice', email: 'alice@example.com' },
+          { id: 2, name: 'Bob', email: 'bob@example.com', invitedById: 1 },
+          { id: 3, name: 'Cara', email: 'cara@example.com', invitedById: 1 },
+          { id: 4, name: 'Dan', email: 'dan@example.com', invitedById: 2 },
+        ]);
+
+        runtime.resetExecutions();
+        const rows = await users
+          .orderBy((user) => user.id.asc())
+          .include('invitedUsers', (invitedUsers) =>
+            invitedUsers.orderBy((invitedUser) => invitedUser.id.asc()),
+          )
+          .all();
+
+        expect(rows).toEqual([
+          {
+            id: 1,
+            name: 'Alice',
+            email: 'alice@example.com',
+            invitedById: null,
+            address: null,
+            invitedUsers: [
+              { id: 2, name: 'Bob', email: 'bob@example.com', invitedById: 1, address: null },
+              { id: 3, name: 'Cara', email: 'cara@example.com', invitedById: 1, address: null },
+            ],
+          },
+          {
+            id: 2,
+            name: 'Bob',
+            email: 'bob@example.com',
+            invitedById: 1,
+            address: null,
+            invitedUsers: [
+              { id: 4, name: 'Dan', email: 'dan@example.com', invitedById: 2, address: null },
+            ],
+          },
+          {
+            id: 3,
+            name: 'Cara',
+            email: 'cara@example.com',
+            invitedById: 1,
+            address: null,
+            invitedUsers: [],
+          },
+          {
+            id: 4,
+            name: 'Dan',
+            email: 'dan@example.com',
+            invitedById: 2,
+            address: null,
+            invitedUsers: [],
+          },
+        ]);
+        expect(runtime.executions).toHaveLength(1);
+        const ast = runtime.executions[0]?.ast;
+        expectSelectAst(ast);
+        const includeJoin = ast.joins?.find(
+          (join) =>
+            join.lateral &&
+            join.source.kind === 'derived-table-source' &&
+            join.source.alias === 'invitedUsers_lateral',
+        );
+        expect(includeJoin).toBeDefined();
+
+        expectDerivedTableSource(includeJoin?.source);
+        const includeAggregateProjection = includeJoin.source.query.projection[0];
+        expectJsonArrayAggExpr(includeAggregateProjection?.expr);
+        expect(includeAggregateProjection.expr.orderBy).toEqual([
+          OrderByItem.asc(ColumnRef.of('invitedUsers__rows', 'invitedUsers__order_0')),
+        ]);
+
+        const rowsSource = includeJoin.source.query.from;
+        expectDerivedTableSource(rowsSource);
+        expect(rowsSource.query.projection.map((item) => item.alias)).toContain(
+          'invitedUsers__order_0',
+        );
+
+        const sql = runtime.executions[0]?.sql;
+        expect(sql).toContain('"invitedUsers__child"."invited_by_id" = "users"."id"');
+      });
+    },
+    timeouts.spinUpPpgDev,
+  );
+
+  it(
+    'single-query include uses correlated strategy when only jsonAgg is enabled',
+    async () => {
+      await withCollectionRuntime(async (runtime) => {
+        const users = createUsersCollectionWithCapabilities(runtime, {
+          // jsonAgg without lateral → correlated subquery strategy.
+          sql: { jsonAgg: true },
+        });
+
+        await seedUsers(runtime, [{ id: 1, name: 'Alice', email: 'alice@example.com' }]);
+        await seedPosts(runtime, [{ id: 10, title: 'Post A', userId: 1, views: 100 }]);
+
+        runtime.resetExecutions();
+        const rows = await users.include('posts').all();
+
+        expect(rows).toEqual([
+          {
+            id: 1,
+            name: 'Alice',
+            email: 'alice@example.com',
+            invitedById: null,
+            address: null,
+            posts: [{ id: 10, title: 'Post A', userId: 1, views: 100, embedding: null }],
+          },
+        ]);
+        expect(runtime.executions).toHaveLength(1);
+
+        const ast = runtime.executions[0]?.ast;
+        expectSelectAst(ast);
+        expect(ast.joins ?? []).toHaveLength(0);
+
+        const postsProjection = ast.projection.find((item) => item.alias === 'posts');
+        expectSubqueryExpr(postsProjection?.expr);
+        const includeAggregateProjection = postsProjection.expr.query.projection[0];
+        expectJsonArrayAggExpr(includeAggregateProjection?.expr);
+        expect(includeAggregateProjection.expr.onEmpty).toBe('emptyArray');
+        expect(includeAggregateProjection.expr.expr.kind).toBe('json-object');
+      });
+    },
+    timeouts.spinUpPpgDev,
+  );
+
+  it(
+    'single-query correlated include correlates self-relations with child alias',
+    async () => {
+      await withCollectionRuntime(async (runtime) => {
+        const users = createUsersCollectionWithCapabilities(runtime, {
+          // jsonAgg without lateral → correlated subquery strategy.
+          sql: { jsonAgg: true },
+        });
+
+        await seedUsers(runtime, [
+          { id: 1, name: 'Alice', email: 'alice@example.com' },
+          { id: 2, name: 'Bob', email: 'bob@example.com', invitedById: 1 },
+          { id: 3, name: 'Cara', email: 'cara@example.com', invitedById: 1 },
+          { id: 4, name: 'Dan', email: 'dan@example.com', invitedById: 2 },
+        ]);
+
+        runtime.resetExecutions();
+        const rows = await users
+          .orderBy((user) => user.id.asc())
+          .include('invitedUsers', (invitedUsers) =>
+            invitedUsers.orderBy((invitedUser) => invitedUser.id.asc()),
+          )
+          .all();
+
+        expect(rows).toEqual([
+          {
+            id: 1,
+            name: 'Alice',
+            email: 'alice@example.com',
+            invitedById: null,
+            address: null,
+            invitedUsers: [
+              { id: 2, name: 'Bob', email: 'bob@example.com', invitedById: 1, address: null },
+              { id: 3, name: 'Cara', email: 'cara@example.com', invitedById: 1, address: null },
+            ],
+          },
+          {
+            id: 2,
+            name: 'Bob',
+            email: 'bob@example.com',
+            invitedById: 1,
+            address: null,
+            invitedUsers: [
+              { id: 4, name: 'Dan', email: 'dan@example.com', invitedById: 2, address: null },
+            ],
+          },
+          {
+            id: 3,
+            name: 'Cara',
+            email: 'cara@example.com',
+            invitedById: 1,
+            address: null,
+            invitedUsers: [],
+          },
+          {
+            id: 4,
+            name: 'Dan',
+            email: 'dan@example.com',
+            invitedById: 2,
+            address: null,
+            invitedUsers: [],
+          },
+        ]);
+        expect(runtime.executions).toHaveLength(1);
+        const ast = runtime.executions[0]?.ast;
+        expectSelectAst(ast);
+
+        const invitedUsersProjection = ast.projection.find((item) => item.alias === 'invitedUsers');
+        expectSubqueryExpr(invitedUsersProjection?.expr);
+        const includeAggregateProjection = invitedUsersProjection.expr.query.projection[0];
+        expectJsonArrayAggExpr(includeAggregateProjection?.expr);
+        expect(includeAggregateProjection.expr.orderBy).toEqual([
+          OrderByItem.asc(ColumnRef.of('invitedUsers__rows', 'invitedUsers__order_0')),
+        ]);
+
+        const rowsSource = invitedUsersProjection.expr.query.from;
+        expectDerivedTableSource(rowsSource);
+        expect(rowsSource.query.projection.map((item) => item.alias)).toContain(
+          'invitedUsers__order_0',
+        );
+
+        const sql = runtime.executions[0]?.sql;
+        expect(sql).toContain('"invitedUsers__child"."invited_by_id" = "users"."id"');
+      });
+    },
+    timeouts.spinUpPpgDev,
+  );
+
+  it(
+    'include() supports nested 2-level includes (users -> posts -> comments)',
+    async () => {
+      await withCollectionRuntime(async (runtime) => {
+        const users = createUsersCollection(runtime);
+
+        await seedUsers(runtime, [
+          { id: 1, name: 'Alice', email: 'alice@example.com' },
+          { id: 2, name: 'Bob', email: 'bob@example.com' },
+        ]);
+        await seedPosts(runtime, [
+          { id: 10, title: 'Post A', userId: 1, views: 100 },
+          { id: 11, title: 'Post B', userId: 1, views: 200 },
+          { id: 12, title: 'Post C', userId: 2, views: 300 },
+        ]);
+        await seedComments(runtime, [
+          { id: 100, body: 'Comment A', postId: 10 },
+          { id: 101, body: 'Comment B', postId: 10 },
+          { id: 102, body: 'Comment C', postId: 11 },
+        ]);
+
+        const rows = await users
+          .orderBy((user) => user.id.asc())
+          .include('posts', (posts) =>
+            posts
+              .orderBy((post) => post.id.asc())
+              .include('comments', (comments) => comments.orderBy((c) => c.id.asc())),
+          )
+          .all();
+
+        expect(rows).toEqual([
+          {
+            id: 1,
+            name: 'Alice',
+            email: 'alice@example.com',
+            invitedById: null,
+            address: null,
+            posts: [
+              {
+                id: 10,
+                title: 'Post A',
+                userId: 1,
+                views: 100,
+                embedding: null,
+                comments: [
+                  { id: 100, body: 'Comment A', postId: 10 },
+                  { id: 101, body: 'Comment B', postId: 10 },
+                ],
+              },
+              {
+                id: 11,
+                title: 'Post B',
+                userId: 1,
+                views: 200,
+                embedding: null,
+                comments: [{ id: 102, body: 'Comment C', postId: 11 }],
+              },
+            ],
+          },
+          {
+            id: 2,
+            name: 'Bob',
+            email: 'bob@example.com',
+            invitedById: null,
+            address: null,
+            posts: [
+              {
+                id: 12,
+                title: 'Post C',
+                userId: 2,
+                views: 300,
+                embedding: null,
+                comments: [],
+              },
+            ],
+          },
+        ]);
+      });
+    },
+    timeouts.spinUpPpgDev,
+  );
+});

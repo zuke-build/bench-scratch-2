@@ -1,0 +1,115 @@
+# Agents — Prisma Next
+
+Welcome. This is a contract‑first, agent‑friendly data layer.
+
+## Start Here
+
+- [Docs Index](docs/README.md) — How the docs are organized and what to read next
+- [Architecture Overview](docs/Architecture%20Overview.md) — High-level design principles
+- [Testing Guide](docs/Testing%20Guide.md) — Philosophy, patterns, and commands
+- [Rules Index](.cursor/rules/README.md) — All Cursor rules organized by topic
+- [ADRs](docs/architecture%20docs/adrs/) — Architecture Decision Records
+
+### Modular Onboarding
+
+- [Getting Started](docs/onboarding/Getting-Started.md) — Build, test, and run demo
+- [Repo Map & Layering](docs/onboarding/Repo-Map-and-Layering.md) — Package organization and import rules
+- [Conventions](docs/onboarding/Conventions.md) — TypeScript, tooling, and code style
+- [Testing](docs/onboarding/Testing.md) — Test commands, patterns, and organization
+- [Common Tasks Playbook](docs/onboarding/Common-Tasks-Playbook.md) — Add operation, split monolith, fix import
+- [Cursor Cloud Agents](docs/onboarding/Cursor-Cloud-Agents.md) — Setup, secrets, lockfile discipline, snapshot management
+
+## Project Overview
+
+**Prisma Next** is a contract-first data access layer:
+
+- **Contract-first**: Emit `contract.json` + `contract.d.ts` — no executable runtime code generation
+- **Composable DSL**: Type-safe query builder (`sql().from(...).select(...)`)
+- **Machine-readable**: Structured artifacts that agents can understand and manipulate
+- **Runtime verification**: Contract hashes and guardrails ensure safety before execution
+
+## Golden Rules
+
+- **Node.js version**: Use the shell's Node — do not run `nvm`/`fnm` or any version switcher. Source of truth is the root `package.json` `engines.node`. If the shell's `node -v` doesn't satisfy that, report that the shell is misconfigured (e.g. user should set their default Node in their version manager, or use Volta) — don't try to switch it yourself.
+- Use `pnpm`, not `npm`. Never use `npx`.
+- Build with `pnpm build` (delegates to Turbo). After changing exported types in a workspace package consumed elsewhere, run that package's `pnpm build` to refresh `dist/*.d.mts` before validating downstream TypeScript.
+- For typecheck/test, use the local `pnpm typecheck` / `pnpm test` scripts rather than writing `tsc`/`vitest` invocations from scratch.
+- Use arktype, not zod.
+- Never add file extensions to imports in TypeScript.
+- Don't add comments if avoidable, prefer code that expresses its intent.
+- Don't add backwards-compat exports unless asked.
+- Always write tests before creating or modifying implementation.
+- Don't reexport from one file in another, except in `exports/` folders.
+- Don't branch on target; use adapters: `.cursor/rules/no-target-branches.mdc`.
+- Keep tests concise; omit "should": `.cursor/rules/omit-should-in-tests.mdc`.
+- Keep docs current (READMEs, rules, links): `.cursor/rules/doc-maintenance.mdc`.
+- Prefer links to canonical docs over long comments.
+
+## Typesafety rules
+
+- Never use `any`.
+- Never use `@ts-expect-error` outside of negative type tests; never use `@ts-nocheck`.
+- Never suppress biome lints.
+- Minimize type casts: prefer explicit types that make casts unnecessary. If unavoidable, narrow the cast as far as possible — never cast a whole object/class when casting one property would suffice.
+- `as unknown as SomeOtherType` is a last resort and must be accompanied by a comment explaining why.
+
+## Common Commands
+
+```bash
+pnpm build                 # Build via Turbo
+pnpm test:packages         # Run package tests (cheapest healthy-workspace signal)
+pnpm test:integration      # Integration tests (PGlite + mongodb-memory-server, no external DB)
+pnpm test:e2e              # E2E tests (also self-contained)
+pnpm test:all              # Everything
+pnpm coverage:packages     # Coverage (packages only)
+pnpm lint:deps             # Validate layering/imports — fix violations, never bypass
+pnpm fixtures:check        # Use this rather than ad-hoc emit-and-diff
+```
+
+## Core Concepts
+
+### Contract Flow
+
+1. **Authoring**: Write `schema.psl` or use TypeScript builders → canonicalized Contract IR
+2. **Emission**: Emitter validates and generates `contract.json` + `contract.d.ts`
+3. **Validation**: `validateContract<Contract>(json)` validates structure and returns typed contract
+4. **Usage**: DSL functions (`sql()`, `schema()`) accept the contract and propagate types
+
+### Key Patterns
+
+- **Type Parameter Pattern**: JSON imports lose literal types. Import the precise types from `contract.d.ts` and validate the JSON at runtime: `validateContract<Contract>(contractJson)`. The type parameter must be the fully-typed `Contract`, not a generic like `SqlContract<SqlStorage>`.
+- **ExecutionContext**: Encapsulates contract, codecs, operations, and types. Pass to `schema()`, `sql()`, `orm()`.
+- **Interface + factory pattern for stateful services**: Stateful services (registries, runtimes, adapters, drivers) are exposed through an interface plus a `createX()` factory; the implementing class stays package-private. Consumers depend on the interface, never the implementation. Pattern reference: [`docs/architecture docs/patterns/interface-plus-factory.md`](docs/architecture%20docs/patterns/interface-plus-factory.md).
+- **Three-layer polymorphic IR for AST/IR class hierarchies**: AST/IR nodes (Contract IR, Schema IR, migration ops) are organised as framework interface → family abstract base → target concrete classes. Concrete classes are publicly exported as the target's IR alphabet; `freezeNode(this)` is called in the constructor. Target packs contribute new entity kinds via `AuthoringContributions.entities` (see [`docs/reference/typescript-patterns.md`](docs/reference/typescript-patterns.md) § "AST/IR class hierarchies"). Pattern references: [`three-layer-polymorphic-ir.md`](docs/architecture%20docs/patterns/three-layer-polymorphic-ir.md), [`frozen-class-ast.md`](docs/architecture%20docs/patterns/frozen-class-ast.md), [`json-canonical-class-in-memory.md`](docs/architecture%20docs/patterns/json-canonical-class-in-memory.md).
+- **Capability Gating**: Features like `includeMany` and `returning()` require capabilities in the contract; gating is enforced at authoring time.
+- **Builder chaining**: Methods return new instances — always chain calls.
+- **Column access**: Use `table.columns.fieldName` to avoid conflicts with table properties.
+
+### Package Organization
+
+Organized by **Domains → Layers → Planes**:
+
+- **Domains**: Framework (target-agnostic), SQL, Document, Targets, Extensions
+- **Layers**: Core → Authoring → Tooling → Lanes → Runtime → Adapters
+- **Planes**: Migration, Runtime, Shared
+
+See `architecture.config.json` for the complete mapping and `pnpm lint:deps` to validate.
+
+## Frequent Tasks
+
+- Day-to-day playbook (add SQL operation, split monolith, fix import violation, etc.): [Common Tasks Playbook](docs/onboarding/Common-Tasks-Playbook.md)
+- Shape and deliver a project (spec → plan → implement): `.agents/rules/drive-project-workflow.mdc` (artifacts live under `projects/`, see `projects/README.md`)
+- Cut the next npm minor release: `.agents/skills/publish-npm-version/SKILL.md` (policy in [`docs/oss/versioning.md`](docs/oss/versioning.md))
+
+## Subsystem Deep Dives
+
+See [`docs/architecture docs/subsystems/`](docs/architecture%20docs/subsystems/) — Data Contract, Contract Emitter & Types, Query Lanes, Runtime & Middleware Framework, Adapters & Targets, Error Handling, Migration System.
+
+## Ask First
+
+- Significant refactors to rule scope (`alwaysApply`) or architecture docs.
+- Changes that affect demo, examples, or CI.
+
+---
+
+**Remember**: This is a prototype. Focus on clear docs that reflect implemented behavior.

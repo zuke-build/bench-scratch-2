@@ -1,0 +1,13 @@
+{
+  "from": null,
+  "to": "sha256:358522152ebe3ca9db3d573471c656778c1845f4cdd424caf06632352b9772fe",
+  "hints": {
+    "used": [],
+    "applied": [],
+    "plannerVersion": "1.0.0"
+  },
+  "labels": [],
+  "providedInvariants": [],
+  "createdAt": "2026-04-09T10:30:13.948Z",
+  "migrationHash": "sha256:0ff6d19daf157c11be29f22923bd9b977893a1a9902e7062ebbbb9005c3b2329"
+}
