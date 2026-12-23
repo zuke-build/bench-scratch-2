@@ -5,6 +5,12 @@ on:
     branches:
       - main
     types: [opened, reopened, synchronize, labeled, unlabeled]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: 'Number of the pull request to check for the "status: blocked" label'
+        required: true
+        type: number
 
 permissions:
   contents: read
@@ -13,6 +19,7 @@ permissions:
 jobs:
   not-blocked:
     name: not-blocked
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     steps:
       - name: 'Verify "status: blocked" label is not applied'
@@ -22,3 +29,21 @@ jobs:
           count: 0
           labels: "status: blocked"
           message: "This PR has the 'status: blocked' label and cannot be merged until that label is removed."
+
+  not-blocked-manual:
+    name: not-blocked-manual
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 'Verify "status: blocked" label is not applied to the given PR'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ inputs.pr }}
+        run: |
+          labels=$(gh pr view "$PR" --json labels --jq '.labels[].name')
+          if printf '%s\n' "$labels" | grep -Fxq 'status: blocked'; then
+            echo "::error::PR #$PR has the 'status: blocked' label and cannot be merged until that label is removed."
+            exit 1
+          fi
+          echo "PR #$PR does not have the 'status: blocked' label."
