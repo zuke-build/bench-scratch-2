@@ -3873,3 +3873,5 @@ declare namespace $host {
 }
 
 //# sourceMappingURL=index.d.ts.map
+
+// Not what the build generates.
